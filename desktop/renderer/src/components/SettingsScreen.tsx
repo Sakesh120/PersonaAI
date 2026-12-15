@@ -226,7 +226,7 @@ function SettingsScreen({
               </p>
 
               <p className="text-xs text-gray-500">
-                Personal Account
+                Local Profile
               </p>
             </div>
 
@@ -269,15 +269,15 @@ function SettingsScreen({
         {/* Settings Cards */}
         <div className="mt-10 grid max-w-4xl gap-5">
 
-          {/* Account */}
+          {/* Local Profile */}
           <div className="rounded-2xl border border-white/10 bg-[#11182B] p-6">
 
             <h3 className="text-lg font-semibold">
-              Account
+              Local Profile
             </h3>
 
             <p className="mt-1 text-sm text-gray-500">
-              Manage your personal account information.
+              Manage this app's local profile information.
             </p>
 
             {/* NEW (Code 2): Profile Photo */}
@@ -306,7 +306,7 @@ function SettingsScreen({
                   </p>
 
                   <p className="mt-1 text-sm text-gray-500">
-                    Add a profile picture to personalize your account.
+                    Add a profile picture to personalize your profile.
                   </p>
 
                   <div className="mt-3 flex flex-wrap gap-2">

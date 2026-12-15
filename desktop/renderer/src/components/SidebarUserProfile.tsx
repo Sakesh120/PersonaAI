@@ -72,7 +72,7 @@ function SidebarUserProfile({
           </p>
 
           <p className="text-xs text-gray-500">
-            Personal Account
+            Local Profile
           </p>
         </div>
       </button>
