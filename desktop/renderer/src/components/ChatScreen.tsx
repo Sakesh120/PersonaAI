@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react"
 import {
-  clearChatMessages,
+  createChatConversation,
   getChatSnapshot,
+  listChatConversations,
+  loadChatMessages,
   sendChatMessage,
+  setChatMessages,
   stopChatResponse, // NEW (Code 2 feature) - chat-store mein add karna hai
   subscribeToChat,
+  type ChatConversation,
 } from "../chat-store"
 
 import PersonaLogo from "./PersonaLogo"
@@ -47,16 +51,10 @@ function ChatScreen({
   const [message, setMessage] = useState("")
   const [isListening, setIsListening] = useState(false)
   const [voiceError, setVoiceError] = useState("")
-
-  // Persist conversation ID
-  const [conversationId, setConversationId] = useState(() => {
-    const savedId = localStorage.getItem("personaAI_conversationId")
-    if (savedId) return savedId
-
-    const newId = crypto.randomUUID()
-    localStorage.setItem("personaAI_conversationId", newId)
-    return newId
-  })
+  const [conversationId, setConversationId] = useState("")
+  const [conversations, setConversations] = useState<ChatConversation[]>([])
+  const [isLoadingConversations, setIsLoadingConversations] = useState(true)
+  const [conversationLoadError, setConversationLoadError] = useState("")
 
   // External store subscription for streaming
   const { messages, isTyping, hasStartedStreaming } = useSyncExternalStore(
@@ -69,13 +67,45 @@ function ChatScreen({
 
   // NEW (Code 2): input reference for auto-focus
   const inputRef = useRef<HTMLInputElement | null>(null)
+  const conversationRequestRef = useRef(0)
 
-  // Persist messages to local storage as backup
   useEffect(() => {
-    if (messages.length > 0) {
-      localStorage.setItem("personaAI_chat", JSON.stringify(messages))
+    let cancelled = false
+
+    const initializeConversations = async () => {
+      try {
+        let nextConversations = await listChatConversations()
+        const savedId = localStorage.getItem("personaAI_conversationId")
+        let selected = nextConversations.find((conversation) => conversation.id === savedId)
+          ?? nextConversations[0]
+
+        if (!selected) {
+          selected = await createChatConversation()
+          nextConversations = [selected]
+        }
+
+        if (cancelled) return
+        setConversations(nextConversations)
+        setConversationId(selected.id)
+        localStorage.setItem("personaAI_conversationId", selected.id)
+        const selectedMessages = await loadChatMessages(selected.id)
+        if (!cancelled) setChatMessages(selectedMessages)
+      } catch (error) {
+        if (!cancelled) {
+          setConversationLoadError(
+            error instanceof Error ? error.message : "Could not load conversations."
+          )
+        }
+      } finally {
+        if (!cancelled) setIsLoadingConversations(false)
+      }
     }
-  }, [messages])
+
+    void initializeConversations()
+    return () => {
+      cancelled = true
+    }
+  }, [])
 
   useEffect(() => {
     return () => {
@@ -95,12 +125,17 @@ function ChatScreen({
   const handleSendMessage = async () => {
     const trimmedMessage = message.trim()
 
-    if (!trimmedMessage || isTyping) {
+    if (!trimmedMessage || isTyping || !conversationId) {
       return
     }
 
     setMessage("")
-    void sendChatMessage(trimmedMessage, conversationId)
+    await sendChatMessage(trimmedMessage, conversationId)
+    try {
+      setConversations(await listChatConversations())
+    } catch {
+      // The persisted chat remains available; keep the current sidebar list.
+    }
   }
 
   // NEW (Code 2): stop response
@@ -112,27 +147,59 @@ function ChatScreen({
     })
   }
 
-  const handleClearChat = () => {
-    const confirmed = window.confirm(
-      "Are you sure you want to clear the chat?"
-    )
+  const handleCreateConversation = async () => {
+    if (isTyping || isLoadingConversations) return
 
-    if (!confirmed) {
-      return
+    const requestId = ++conversationRequestRef.current
+    setIsLoadingConversations(true)
+    setConversationLoadError("")
+    try {
+      const conversation = await createChatConversation()
+      if (requestId !== conversationRequestRef.current) return
+      setConversations((current) => [
+        conversation,
+        ...current.filter((item) => item.id !== conversation.id),
+      ])
+      setConversationId(conversation.id)
+      localStorage.setItem("personaAI_conversationId", conversation.id)
+      setChatMessages([])
+      setMessage("")
+    } catch (error) {
+      setConversationLoadError(
+        error instanceof Error ? error.message : "Could not create a conversation."
+      )
+    } finally {
+      if (requestId === conversationRequestRef.current) {
+        setIsLoadingConversations(false)
+      }
     }
+  }
 
-    // Wipe local storage & generate new conversation ID
-    const newConversationId = crypto.randomUUID()
-    setConversationId(newConversationId)
-    localStorage.setItem("personaAI_conversationId", newConversationId)
+  const handleSelectConversation = async (id: string) => {
+    if (isTyping || isLoadingConversations || id === conversationId) return
 
-    clearChatMessages()
-
-    // NEW (Code 2): clear ke baad input reset + focus
-    setMessage("")
-    requestAnimationFrame(() => {
-      inputRef.current?.focus()
-    })
+    const requestId = ++conversationRequestRef.current
+    setConversationId(id)
+    localStorage.setItem("personaAI_conversationId", id)
+    setChatMessages([])
+    setIsLoadingConversations(true)
+    setConversationLoadError("")
+    try {
+      const loadedMessages = await loadChatMessages(id)
+      if (requestId === conversationRequestRef.current) {
+        setChatMessages(loadedMessages)
+      }
+    } catch (error) {
+      if (requestId === conversationRequestRef.current) {
+        setConversationLoadError(
+          error instanceof Error ? error.message : "Could not load conversation."
+        )
+      }
+    } finally {
+      if (requestId === conversationRequestRef.current) {
+        setIsLoadingConversations(false)
+      }
+    }
   }
 
   const handleKeyDown = (
@@ -275,6 +342,67 @@ function ChatScreen({
 
         </nav>
 
+        <section className="mt-8 flex min-h-0 flex-1 flex-col" aria-label="Conversations">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-[10x] font-semibold tracking-[0.16em] text-gray-500">
+              CONVERSATIONS
+            </h2>
+            <button
+              type="button"
+              onClick={() => void handleCreateConversation()}
+              disabled={isTyping || isLoadingConversations}
+              aria-label="Create new conversation"
+              title="Create new conversation"
+              className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#263449] text-gray-400 transition hover:bg-white/5 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              <span aria-hidden="true">+</span>
+            </button>
+          </div>
+
+          <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
+            {isLoadingConversations && conversations.length === 0 ? (
+              <p className="px-2 py-3 text-xs text-gray-500">Loading conversations...</p>
+            ) : conversations.length === 0 ? (
+              <p className="px-2 py-3 text-xs text-gray-500">No conversations yet</p>
+            ) : (
+              conversations.map((conversation) => (
+                <button
+                  key={conversation.id}
+                  type="button"
+                  onClick={() => void handleSelectConversation(conversation.id)}
+                  disabled={isTyping || isLoadingConversations}
+                  aria-current={conversation.id === conversationId ? "page" : undefined}
+                  className={`w-full rounded-lg px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                    conversation.id === conversationId
+                      ? "bg-[#162033] text-sky-200"
+                      : "text-slate-400 hover:bg-white/[0.04] hover:text-white"
+                  }`}
+                >
+                  <span className="block truncate text-xs font-medium" title={conversation.title}>
+                    {conversation.title}
+                  </span>
+                  <time
+                    className="mt-1 block text-[10px] text-gray-500"
+                    dateTime={conversation.updated_at}
+                  >
+                    {new Date(conversation.updated_at).toLocaleString(undefined, {
+                      month: "short",
+                      day: "numeric",
+                      hour: "numeric",
+                      minute: "2-digit",
+                    })}
+                  </time>
+                </button>
+              ))
+            )}
+          </div>
+          {conversationLoadError && (
+            <p className="mt-2 text-xs text-red-300" role="alert">
+              {conversationLoadError}
+            </p>
+          )}
+        </section>
+
         {/* NEW (Code 2): Sidebar User Profile (replaces static bottom card) */}
         <div className="mt-auto border-t border-[#263449] pt-4">
           <SidebarUserProfile
@@ -302,7 +430,9 @@ function ChatScreen({
               <span className="absolute -bottom-0.5 -right-0.5 h-2.5 w-2.5 rounded-full border-2 border-[#0B1222] bg-emerald-400" />
             </div>
             <div>
-              <h2 className="text-xl font-bold">AI Chat</h2>
+              <h2 className="max-w-[32rem] truncate text-xl font-bold">
+                {conversations.find((conversation) => conversation.id === conversationId)?.title || "AI Chat"}
+              </h2>
               <div className="mt-1 flex items-center gap-2">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
                 <p className="text-xs text-gray-500">Personal AI Assistant</p>
@@ -313,10 +443,11 @@ function ChatScreen({
           <div className="flex items-center gap-3">
             <button
               type="button"
-              onClick={handleClearChat}
-              className="rounded-xl border border-red-500/20 bg-red-500/5 px-4 py-2.5 text-sm text-red-300 transition-all duration-200 hover:bg-red-500/10"
+              onClick={() => void handleCreateConversation()}
+              disabled={isTyping || isLoadingConversations}
+              className="rounded-xl border border-[#263449] bg-[#111827] px-4 py-2.5 text-sm text-slate-300 transition-all duration-200 hover:bg-[#162033] hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
             >
-              Clear Chat
+              New Chat
             </button>
             <button
               type="button"
@@ -332,7 +463,17 @@ function ChatScreen({
         {/* Messages Container (min-h-0 added from Code 2 for proper scrolling) */}
         <div className="min-h-0 flex-1 overflow-y-auto px-8 py-8">
 
-          {messages.length === 0 && !isTyping ? (
+          {conversationLoadError && (
+            <p className="mx-auto mb-4 max-w-4xl text-sm text-red-300" role="alert">
+              {conversationLoadError}
+            </p>
+          )}
+
+          {isLoadingConversations ? (
+            <div className="flex h-full items-center justify-center text-sm text-slate-500">
+              Loading conversation...
+            </div>
+          ) : messages.length === 0 && !isTyping ? (
             <div className="flex h-full items-center justify-center">
               <div className="text-center">
                 <h1 className="text-3xl font-semibold tracking-tight text-slate-100">

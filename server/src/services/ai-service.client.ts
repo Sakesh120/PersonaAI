@@ -2,6 +2,7 @@ type ChatRequest = {
   message: string;
   conversationId?: string;
   context?: Record<string, unknown>;
+  messages?: Array<{ role: "user" | "assistant"; content: string }>;
 };
 
 export class AIServiceClient {

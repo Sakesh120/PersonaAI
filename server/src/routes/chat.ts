@@ -96,8 +96,21 @@ router.post("/:chatId/messages", async (req, res, next) => {
       return res.status(404).json({ error: "chat not found" });
     }
 
+    const history = getChatMessages(chatId)
+      .filter((chatMessage) => chatMessage.role === "user" || chatMessage.role === "ai")
+      .slice(-20)
+      .map((chatMessage) => ({
+        role: chatMessage.role === "ai" ? "assistant" as const : "user" as const,
+        content: chatMessage.content
+      }));
+    if (history.length === 0) {
+      const chat = getChat(chatId);
+      if (chat?.title === "New chat") {
+        updateChatTitle(chatId, message.trim().slice(0, 80) || "New chat");
+      }
+    }
     const userMessage = addMessage(chatId, message, "user");
-    const response = await aiClient.chat({ message, conversationId: chatId });
+    const response = await aiClient.chat({ message, conversationId: chatId, messages: history });
     const assistantMessage = addMessage(chatId, response.response, "ai");
     res.json({ ...response, userMessage, assistantMessage });
   } catch (error) {
@@ -122,9 +135,22 @@ router.post("/:chatId/messages/stream", async (req, res, next) => {
       return res.status(404).json({ error: "chat not found" });
     }
 
+    const history = getChatMessages(chatId)
+      .filter((chatMessage) => chatMessage.role === "user" || chatMessage.role === "ai")
+      .slice(-20)
+      .map((chatMessage) => ({
+        role: chatMessage.role === "ai" ? "assistant" as const : "user" as const,
+        content: chatMessage.content
+      }));
+    if (history.length === 0) {
+      const chat = getChat(chatId);
+      if (chat?.title === "New chat") {
+        updateChatTitle(chatId, message.trim().slice(0, 80) || "New chat");
+      }
+    }
     addMessage(chatId, message, "user");
     const upstream = await aiClient.streamChat(
-      { message, conversationId: chatId },
+      { message, conversationId: chatId, messages: history },
       abortController.signal
     );
 

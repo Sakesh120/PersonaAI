@@ -1,7 +1,14 @@
 export interface ChatMessage {
-  id: number
+  id: number | string
   sender: "user" | "ai"
   text: string
+}
+
+export interface ChatConversation {
+  id: string
+  title: string
+  created_at: string
+  updated_at: string
 }
 
 interface ChatSnapshot {
@@ -10,76 +17,17 @@ interface ChatSnapshot {
   hasStartedStreaming: boolean
 }
 
-interface PersistedChat {
-  messages: ChatMessage[]
-  pendingAssistantMessageId: number | null
-}
-
-const storageKey = "personaAI_chat"
 const listeners = new Set<() => void>()
 let activeRequest: AbortController | null = null
-let pendingAssistantMessageId: number | null = null
-let recoveredInterruptedStream = false
-
-function initialMessages(): ChatMessage[] {
-  const stored = localStorage.getItem(storageKey)
-  if (stored) {
-    try {
-      const parsed = JSON.parse(stored) as ChatMessage[] | PersistedChat
-      const messages = Array.isArray(parsed) ? parsed : parsed.messages
-      pendingAssistantMessageId = Array.isArray(parsed)
-        ? null
-        : parsed.pendingAssistantMessageId
-
-      if (Array.isArray(messages)) {
-        if (pendingAssistantMessageId !== null) {
-          const interruptedMessageId = pendingAssistantMessageId
-          pendingAssistantMessageId = null
-          recoveredInterruptedStream = true
-          return messages.map((message) =>
-            message.id === interruptedMessageId
-              ? {
-                  ...message,
-                  text: message.text
-                    ? `${message.text}\n\n[Response interrupted when the app was refreshed.]`
-                    : "[Response interrupted when the app was refreshed.]",
-                }
-              : message
-          )
-        }
-        return messages
-      }
-    } catch {
-      return []
-    }
-  }
-
-  return []
-}
 
 let snapshot: ChatSnapshot = {
-  messages: initialMessages(),
+  messages: [],
   isTyping: false,
   hasStartedStreaming: false,
 }
 
-function persistMessages(): void {
-  localStorage.setItem(
-    storageKey,
-    JSON.stringify({
-      messages: snapshot.messages,
-      pendingAssistantMessageId,
-    } satisfies PersistedChat)
-  )
-}
-
-if (recoveredInterruptedStream) {
-  persistMessages()
-}
-
 function publish(nextSnapshot: ChatSnapshot): void {
   snapshot = nextSnapshot
-  persistMessages()
   listeners.forEach((listener) => listener())
 }
 
@@ -96,18 +44,64 @@ export function getChatSnapshot(): ChatSnapshot {
   return snapshot
 }
 
+export async function listChatConversations(): Promise<ChatConversation[]> {
+  const response = await fetch("http://127.0.0.1:3001/api/chats")
+  if (!response.ok) {
+    throw new Error(`Could not load conversations (${response.status})`)
+  }
+  return response.json() as Promise<ChatConversation[]>
+}
+
+export async function createChatConversation(): Promise<ChatConversation> {
+  const response = await fetch("http://127.0.0.1:3001/api/chats", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: crypto.randomUUID(), title: "New chat" }),
+  })
+  if (!response.ok) {
+    throw new Error(`Could not create conversation (${response.status})`)
+  }
+  return response.json() as Promise<ChatConversation>
+}
+
+export async function loadChatMessages(conversationId: string): Promise<ChatMessage[]> {
+  const response = await fetch(
+    `http://127.0.0.1:3001/api/chats/${encodeURIComponent(conversationId)}/messages`
+  )
+  if (!response.ok) {
+    throw new Error(`Could not load conversation (${response.status})`)
+  }
+  const messages = await response.json() as Array<{
+    id: string
+    content: string
+    role: "user" | "ai" | "system"
+  }>
+  return messages
+    .filter((message): message is { id: string; content: string; role: "user" | "ai" } =>
+      message.role === "user" || message.role === "ai"
+    )
+    .map((message) => ({
+      id: message.id,
+      sender: message.role,
+      text: message.content,
+    }))
+}
+
+export function setChatMessages(messages: ChatMessage[]): void {
+  publish({ ...snapshot, messages })
+}
+
 export async function sendChatMessage(message: string, conversationId: string): Promise<void> {
   if (snapshot.isTyping) return
 
   const userMessage: ChatMessage = {
-    id: Date.now(),
+    id: crypto.randomUUID(),
     sender: "user",
     text: message,
   }
-  const assistantMessageId = userMessage.id + 1
+  const assistantMessageId = crypto.randomUUID()
   const controller = new AbortController()
   activeRequest = controller
-  pendingAssistantMessageId = assistantMessageId
 
   publish({
     messages: [
@@ -224,7 +218,6 @@ export async function sendChatMessage(message: string, conversationId: string): 
   } finally {
     if (activeRequest === controller) {
       activeRequest = null
-      pendingAssistantMessageId = null
       publish({ ...snapshot, isTyping: false, hasStartedStreaming: false })
     }
   }
@@ -237,7 +230,6 @@ export function stopChatResponse(): void {
 
   const controller = activeRequest
   activeRequest = null
-  pendingAssistantMessageId = null
   controller.abort()
 
   publish({
@@ -250,7 +242,6 @@ export function stopChatResponse(): void {
 export function clearChatMessages(): void {
   activeRequest?.abort()
   activeRequest = null
-  pendingAssistantMessageId = null
   publish({
     messages: [],
     isTyping: false,

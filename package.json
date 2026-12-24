@@ -6,6 +6,7 @@
 
   "scripts": {
     "dev": "npm --prefix desktop/renderer run dev",
+    "dev:all": "node scripts/dev-all.mjs",
     "electron": "npm --prefix desktop/renderer run electron",
     "build": "npm --prefix desktop/renderer run build",
     "lint": "npm --prefix desktop/renderer run lint",
