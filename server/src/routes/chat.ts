@@ -14,6 +14,29 @@ import {
 
 export const router = express.Router();
 const aiClient = new AIServiceClient(env.aiServiceUrl);
+const MAX_HISTORY_MESSAGES = 20;
+
+function buildModelHistory(chatId: string): Array<{ role: "user" | "assistant"; content: string }> {
+  return getChatMessages(chatId)
+    .filter(
+      (chatMessage) =>
+        (chatMessage.role === "user" || chatMessage.role === "ai") &&
+        chatMessage.content.trim().length > 0
+    )
+    .slice(-MAX_HISTORY_MESSAGES)
+    .map((chatMessage) => ({
+      role: chatMessage.role === "ai" ? "assistant" as const : "user" as const,
+      content: chatMessage.content
+    }));
+}
+
+function maybeSetInitialTitle(chatId: string, message: string, hadHistory: boolean): void {
+  if (hadHistory) return;
+  const chat = getChat(chatId);
+  if (chat?.title === "New chat") {
+    updateChatTitle(chatId, message.trim().slice(0, 80) || "New chat");
+  }
+}
 
 // List chats so the client can show the user's conversations. -> working
 router.get("/", (_req, res) => {
@@ -96,21 +119,14 @@ router.post("/:chatId/messages", async (req, res, next) => {
       return res.status(404).json({ error: "chat not found" });
     }
 
-    const history = getChatMessages(chatId)
-      .filter((chatMessage) => chatMessage.role === "user" || chatMessage.role === "ai")
-      .slice(-20)
-      .map((chatMessage) => ({
-        role: chatMessage.role === "ai" ? "assistant" as const : "user" as const,
-        content: chatMessage.content
-      }));
-    if (history.length === 0) {
-      const chat = getChat(chatId);
-      if (chat?.title === "New chat") {
-        updateChatTitle(chatId, message.trim().slice(0, 80) || "New chat");
-      }
-    }
+    // Load persisted prior history BEFORE saving the new user message so it is never duplicated.
+    const history = buildModelHistory(chatId);
+    maybeSetInitialTitle(chatId, message, history.length > 0);
     const userMessage = addMessage(chatId, message, "user");
     const response = await aiClient.chat({ message, conversationId: chatId, messages: history });
+    if (!response.response || !response.response.trim()) {
+      return res.status(502).json({ error: "AI service returned an empty response" });
+    }
     const assistantMessage = addMessage(chatId, response.response, "ai");
     res.json({ ...response, userMessage, assistantMessage });
   } catch (error) {
@@ -135,19 +151,9 @@ router.post("/:chatId/messages/stream", async (req, res, next) => {
       return res.status(404).json({ error: "chat not found" });
     }
 
-    const history = getChatMessages(chatId)
-      .filter((chatMessage) => chatMessage.role === "user" || chatMessage.role === "ai")
-      .slice(-20)
-      .map((chatMessage) => ({
-        role: chatMessage.role === "ai" ? "assistant" as const : "user" as const,
-        content: chatMessage.content
-      }));
-    if (history.length === 0) {
-      const chat = getChat(chatId);
-      if (chat?.title === "New chat") {
-        updateChatTitle(chatId, message.trim().slice(0, 80) || "New chat");
-      }
-    }
+    // Load persisted prior history BEFORE saving the new user message so it is never duplicated.
+    const history = buildModelHistory(chatId);
+    maybeSetInitialTitle(chatId, message, history.length > 0);
     addMessage(chatId, message, "user");
     const upstream = await aiClient.streamChat(
       { message, conversationId: chatId, messages: history },
@@ -174,25 +180,42 @@ router.post("/:chatId/messages/stream", async (req, res, next) => {
     const reader = upstream.body.getReader();
     const decoder = new TextDecoder();
     let assistantContent = "";
+    let streamCompleted = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
-        if (done || res.destroyed) break;
+        if (done) {
+          streamCompleted = !abortController.signal.aborted && !res.destroyed;
+          break;
+        }
+        if (abortController.signal.aborted || res.destroyed) break;
         const chunk = Buffer.from(value);
         assistantContent += decoder.decode(chunk, { stream: true });
         if (!res.write(chunk)) {
-          await new Promise<void>((resolve) => res.once("drain", resolve));
+          await new Promise<void>((resolve) => {
+            const doneWaiting = () => {
+              res.off("drain", doneWaiting);
+              res.off("close", doneWaiting);
+              resolve();
+            };
+            res.once("drain", doneWaiting);
+            res.once("close", doneWaiting);
+          });
         }
       }
-      assistantContent += decoder.decode();
+      if (streamCompleted) {
+        assistantContent += decoder.decode();
+      }
     } finally {
       reader.releaseLock();
     }
 
-    if (assistantContent) {
+    if (streamCompleted && assistantContent.trim().length > 0) {
       addMessage(chatId, assistantContent, "ai");
     }
-    res.end();
+    if (!res.writableEnded && !res.destroyed) {
+      res.end();
+    }
   } catch (error) {
     if (abortController.signal.aborted) {
       if (!res.writableEnded) res.end();

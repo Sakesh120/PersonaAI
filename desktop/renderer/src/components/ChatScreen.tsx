@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react"
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react"
 import {
   createChatConversation,
   getChatSnapshot,
@@ -53,8 +53,11 @@ function ChatScreen({
   const [voiceError, setVoiceError] = useState("")
   const [conversationId, setConversationId] = useState("")
   const [conversations, setConversations] = useState<ChatConversation[]>([])
-  const [isLoadingConversations, setIsLoadingConversations] = useState(true)
-  const [conversationLoadError, setConversationLoadError] = useState("")
+  const [isLoadingList, setIsLoadingList] = useState(true)
+  const [isLoadingMessages, setIsLoadingMessages] = useState(false)
+  const [isCreatingConversation, setIsCreatingConversation] = useState(false)
+  const [conversationListError, setConversationListError] = useState("")
+  const [messageLoadError, setMessageLoadError] = useState("")
 
   // External store subscription for streaming
   const { messages, isTyping, hasStartedStreaming } = useSyncExternalStore(
@@ -68,44 +71,121 @@ function ChatScreen({
   // NEW (Code 2): input reference for auto-focus
   const inputRef = useRef<HTMLInputElement | null>(null)
   const conversationRequestRef = useRef(0)
+  const listRequestRef = useRef(0)
+  const messagesAbortRef = useRef<AbortController | null>(null)
+  const mountedRef = useRef(true)
 
-  useEffect(() => {
-    let cancelled = false
+  const loadTranscript = useCallback(async (targetId: string) => {
+    messagesAbortRef.current?.abort()
+    const controller = new AbortController()
+    messagesAbortRef.current = controller
+    const requestId = ++conversationRequestRef.current
 
-    const initializeConversations = async () => {
-      try {
-        let nextConversations = await listChatConversations()
-        const savedId = localStorage.getItem("personaAI_conversationId")
-        let selected = nextConversations.find((conversation) => conversation.id === savedId)
-          ?? nextConversations[0]
+    setIsLoadingMessages(true)
+    setMessageLoadError("")
 
-        if (!selected) {
-          selected = await createChatConversation()
-          nextConversations = [selected]
-        }
-
-        if (cancelled) return
-        setConversations(nextConversations)
-        setConversationId(selected.id)
-        localStorage.setItem("personaAI_conversationId", selected.id)
-        const selectedMessages = await loadChatMessages(selected.id)
-        if (!cancelled) setChatMessages(selectedMessages)
-      } catch (error) {
-        if (!cancelled) {
-          setConversationLoadError(
-            error instanceof Error ? error.message : "Could not load conversations."
-          )
-        }
-      } finally {
-        if (!cancelled) setIsLoadingConversations(false)
+    try {
+      const loadedMessages = await loadChatMessages(targetId, controller.signal)
+      if (!mountedRef.current || requestId !== conversationRequestRef.current || controller.signal.aborted) {
+        return
+      }
+      setChatMessages(loadedMessages, targetId)
+    } catch (error) {
+      if (!mountedRef.current || requestId !== conversationRequestRef.current || controller.signal.aborted) {
+        return
+      }
+      setMessageLoadError(
+        error instanceof Error ? error.message : "Could not load conversation."
+      )
+    } finally {
+      if (mountedRef.current && requestId === conversationRequestRef.current) {
+        setIsLoadingMessages(false)
       }
     }
+  }, [])
 
-    void initializeConversations()
-    return () => {
-      cancelled = true
+  const refreshConversations = useCallback(async () => {
+    const requestId = ++listRequestRef.current
+    try {
+      const nextConversations = await listChatConversations()
+      if (!mountedRef.current || requestId !== listRequestRef.current) return
+      setConversations(nextConversations)
+      setConversationListError("")
+      return nextConversations
+    } catch (error) {
+      if (!mountedRef.current || requestId !== listRequestRef.current) return
+      setConversationListError(
+        error instanceof Error ? error.message : "Could not load conversations."
+      )
+      return undefined
     }
   }, [])
+
+  const initializeConversations = useCallback(async (markLoading = true) => {
+    const listRequestId = ++listRequestRef.current
+    const messageRequestId = ++conversationRequestRef.current
+    messagesAbortRef.current?.abort()
+    if (markLoading) {
+      setIsLoadingList(true)
+    }
+    setConversationListError("")
+    setMessageLoadError("")
+
+    try {
+      const nextConversations = await listChatConversations()
+      if (!mountedRef.current || listRequestId !== listRequestRef.current) return
+
+      setConversations(nextConversations)
+
+      // If the user started creating/selecting a chat before init finished, don't override them.
+      if (messageRequestId !== conversationRequestRef.current) return
+
+      const savedId = localStorage.getItem("personaAI_conversationId")
+      const selected = nextConversations.find((conversation) => conversation.id === savedId)
+        ?? nextConversations[0]
+
+      if (!selected) {
+        localStorage.removeItem("personaAI_conversationId")
+        setConversationId("")
+        setChatMessages([], "")
+        return
+      }
+
+      setConversationId(selected.id)
+      localStorage.setItem("personaAI_conversationId", selected.id)
+
+      const currentSnapshot = getChatSnapshot()
+      if (currentSnapshot.isTyping && currentSnapshot.conversationId === selected.id) {
+        return
+      }
+
+      setChatMessages([], selected.id)
+      await loadTranscript(selected.id)
+    } catch (error) {
+      if (!mountedRef.current || listRequestId !== listRequestRef.current) return
+      setConversationListError(
+        error instanceof Error ? error.message : "Could not load conversations."
+      )
+    } finally {
+      if (mountedRef.current && listRequestId === listRequestRef.current) {
+        setIsLoadingList(false)
+      }
+    }
+  }, [loadTranscript])
+
+  useEffect(() => {
+    mountedRef.current = true
+    const timer = window.setTimeout(() => {
+      if (mountedRef.current) {
+        void initializeConversations(false)
+      }
+    }, 0)
+    return () => {
+      mountedRef.current = false
+      window.clearTimeout(timer)
+      messagesAbortRef.current?.abort()
+    }
+  }, [initializeConversations])
 
   useEffect(() => {
     return () => {
@@ -125,16 +205,43 @@ function ChatScreen({
   const handleSendMessage = async () => {
     const trimmedMessage = message.trim()
 
-    if (!trimmedMessage || isTyping || !conversationId) {
+    if (!trimmedMessage || isTyping || isCreatingConversation) {
       return
     }
 
+    let targetConversationId = conversationId
+    if (!targetConversationId) {
+      setIsCreatingConversation(true)
+      setConversationListError("")
+      try {
+        const conversation = await createChatConversation()
+        if (!mountedRef.current) return
+        targetConversationId = conversation.id
+        setConversations((current) => [
+          conversation,
+          ...current.filter((item) => item.id !== conversation.id),
+        ])
+        setConversationId(conversation.id)
+        localStorage.setItem("personaAI_conversationId", conversation.id)
+        setChatMessages([], conversation.id)
+      } catch (error) {
+        if (mountedRef.current) {
+          setConversationListError(
+            error instanceof Error ? error.message : "Could not create a conversation."
+          )
+        }
+        return
+      } finally {
+        if (mountedRef.current) {
+          setIsCreatingConversation(false)
+        }
+      }
+    }
+
     setMessage("")
-    await sendChatMessage(trimmedMessage, conversationId)
-    try {
-      setConversations(await listChatConversations())
-    } catch {
-      // The persisted chat remains available; keep the current sidebar list.
+    await sendChatMessage(trimmedMessage, targetConversationId)
+    if (mountedRef.current) {
+      await refreshConversations()
     }
   }
 
@@ -148,58 +255,48 @@ function ChatScreen({
   }
 
   const handleCreateConversation = async () => {
-    if (isTyping || isLoadingConversations) return
+    if (isCreatingConversation) return
 
+    messagesAbortRef.current?.abort()
     const requestId = ++conversationRequestRef.current
-    setIsLoadingConversations(true)
-    setConversationLoadError("")
+    setIsCreatingConversation(true)
+    setIsLoadingMessages(false)
+    setConversationListError("")
+    setMessageLoadError("")
     try {
       const conversation = await createChatConversation()
-      if (requestId !== conversationRequestRef.current) return
+      if (!mountedRef.current || requestId !== conversationRequestRef.current) return
       setConversations((current) => [
         conversation,
         ...current.filter((item) => item.id !== conversation.id),
       ])
       setConversationId(conversation.id)
       localStorage.setItem("personaAI_conversationId", conversation.id)
-      setChatMessages([])
+      setChatMessages([], conversation.id)
       setMessage("")
+      requestAnimationFrame(() => {
+        inputRef.current?.focus()
+      })
     } catch (error) {
-      setConversationLoadError(
-        error instanceof Error ? error.message : "Could not create a conversation."
-      )
+      if (mountedRef.current && requestId === conversationRequestRef.current) {
+        setConversationListError(
+          error instanceof Error ? error.message : "Could not create a conversation."
+        )
+      }
     } finally {
-      if (requestId === conversationRequestRef.current) {
-        setIsLoadingConversations(false)
+      if (mountedRef.current && requestId === conversationRequestRef.current) {
+        setIsCreatingConversation(false)
       }
     }
   }
 
   const handleSelectConversation = async (id: string) => {
-    if (isTyping || isLoadingConversations || id === conversationId) return
+    if (id === conversationId) return
 
-    const requestId = ++conversationRequestRef.current
     setConversationId(id)
     localStorage.setItem("personaAI_conversationId", id)
-    setChatMessages([])
-    setIsLoadingConversations(true)
-    setConversationLoadError("")
-    try {
-      const loadedMessages = await loadChatMessages(id)
-      if (requestId === conversationRequestRef.current) {
-        setChatMessages(loadedMessages)
-      }
-    } catch (error) {
-      if (requestId === conversationRequestRef.current) {
-        setConversationLoadError(
-          error instanceof Error ? error.message : "Could not load conversation."
-        )
-      }
-    } finally {
-      if (requestId === conversationRequestRef.current) {
-        setIsLoadingConversations(false)
-      }
-    }
+    setChatMessages([], id)
+    await loadTranscript(id)
   }
 
   const handleKeyDown = (
@@ -350,7 +447,7 @@ function ChatScreen({
             <button
               type="button"
               onClick={() => void handleCreateConversation()}
-              disabled={isTyping || isLoadingConversations}
+              disabled={isCreatingConversation}
               aria-label="Create new conversation"
               title="Create new conversation"
               className="flex h-7 w-7 items-center justify-center rounded-lg border border-[#263449] text-gray-400 transition hover:bg-white/5 hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
@@ -360,8 +457,21 @@ function ChatScreen({
           </div>
 
           <div className="min-h-0 flex-1 space-y-1 overflow-y-auto pr-1">
-            {isLoadingConversations && conversations.length === 0 ? (
+            {isLoadingList && conversations.length === 0 ? (
               <p className="px-2 py-3 text-xs text-gray-500">Loading conversations...</p>
+            ) : conversationListError && conversations.length === 0 ? (
+              <div className="px-2 py-3">
+                <p className="text-xs text-red-300" role="alert">
+                  {conversationListError}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void initializeConversations()}
+                  className="mt-2 rounded-md border border-[#263449] px-2 py-1 text-[11px] text-slate-300 transition hover:bg-white/5 hover:text-white"
+                >
+                  Retry
+                </button>
+              </div>
             ) : conversations.length === 0 ? (
               <p className="px-2 py-3 text-xs text-gray-500">No conversations yet</p>
             ) : (
@@ -370,9 +480,8 @@ function ChatScreen({
                   key={conversation.id}
                   type="button"
                   onClick={() => void handleSelectConversation(conversation.id)}
-                  disabled={isTyping || isLoadingConversations}
                   aria-current={conversation.id === conversationId ? "page" : undefined}
-                  className={`w-full rounded-lg px-3 py-2 text-left transition disabled:cursor-not-allowed disabled:opacity-60 ${
+                  className={`w-full rounded-lg px-3 py-2 text-left transition ${
                     conversation.id === conversationId
                       ? "bg-[#162033] text-sky-200"
                       : "text-slate-400 hover:bg-white/[0.04] hover:text-white"
@@ -396,10 +505,19 @@ function ChatScreen({
               ))
             )}
           </div>
-          {conversationLoadError && (
-            <p className="mt-2 text-xs text-red-300" role="alert">
-              {conversationLoadError}
-            </p>
+          {conversationListError && conversations.length > 0 && (
+            <div className="mt-2 flex items-center justify-between gap-2">
+              <p className="text-xs text-red-300" role="alert">
+                {conversationListError}
+              </p>
+              <button
+                type="button"
+                onClick={() => void refreshConversations()}
+                className="shrink-0 text-[11px] text-sky-300 hover:text-sky-200"
+              >
+                Retry
+              </button>
+            </div>
           )}
         </section>
 
@@ -444,7 +562,7 @@ function ChatScreen({
             <button
               type="button"
               onClick={() => void handleCreateConversation()}
-              disabled={isTyping || isLoadingConversations}
+              disabled={isCreatingConversation}
               className="rounded-xl border border-[#263449] bg-[#111827] px-4 py-2.5 text-sm text-slate-300 transition-all duration-200 hover:bg-[#162033] hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
             >
               New Chat
@@ -463,17 +581,26 @@ function ChatScreen({
         {/* Messages Container (min-h-0 added from Code 2 for proper scrolling) */}
         <div className="min-h-0 flex-1 overflow-y-auto px-8 py-8">
 
-          {conversationLoadError && (
-            <p className="mx-auto mb-4 max-w-4xl text-sm text-red-300" role="alert">
-              {conversationLoadError}
-            </p>
+          {messageLoadError && (
+            <div className="mx-auto mb-4 flex max-w-4xl items-center justify-between gap-3 rounded-xl border border-red-400/20 bg-red-500/10 px-4 py-3 text-sm text-red-300" role="alert">
+              <span>{messageLoadError}</span>
+              {conversationId && (
+                <button
+                  type="button"
+                  onClick={() => void loadTranscript(conversationId)}
+                  className="shrink-0 rounded-lg border border-red-400/30 px-3 py-1 text-xs text-red-200 transition hover:bg-red-500/20"
+                >
+                  Retry
+                </button>
+              )}
+            </div>
           )}
 
-          {isLoadingConversations ? (
+          {(isLoadingList && conversations.length === 0) || isLoadingMessages ? (
             <div className="flex h-full items-center justify-center text-sm text-slate-500">
               Loading conversation...
             </div>
-          ) : messages.length === 0 && !isTyping ? (
+          ) : messages.length === 0 && !isTyping && !messageLoadError ? (
             <div className="flex h-full items-center justify-center">
               <div className="text-center">
                 <h1 className="text-3xl font-semibold tracking-tight text-slate-100">
@@ -523,15 +650,31 @@ function ChatScreen({
                         <span className="h-2 w-2 animate-bounce rounded-full bg-purple-400 [animation-delay:300ms]" />
                       </div>
                     ) : (
-                      <p
-                        className={
-                          chatMessage.sender === "user"
-                            ? "text-sm leading-6 text-white"
-                            : "text-sm leading-6 text-gray-300"
-                        }
-                      >
-                        {chatMessage.text}
-                      </p>
+                      <>
+                        {chatMessage.text && (
+                          <p
+                            className={
+                              chatMessage.sender === "user"
+                                ? "whitespace-pre-wrap text-sm leading-6 text-white"
+                                : chatMessage.status === "error"
+                                  ? "whitespace-pre-wrap text-sm leading-6 text-red-300"
+                                  : "whitespace-pre-wrap text-sm leading-6 text-gray-300"
+                            }
+                          >
+                            {chatMessage.text}
+                          </p>
+                        )}
+                        {chatMessage.status === "interrupted" && (
+                          <p className={`${chatMessage.text ? "mt-2" : ""} text-xs text-amber-300`}>
+                            Response stopped before completion — not saved.
+                          </p>
+                        )}
+                        {chatMessage.status === "error" && (
+                          <p className="mt-2 text-xs text-red-300/80">
+                            Not saved to conversation history.
+                          </p>
+                        )}
+                      </>
                     )}
                   </div>
 

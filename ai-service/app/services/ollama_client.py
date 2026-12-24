@@ -129,14 +129,21 @@ async def stream_ollama(
         async with client.stream("POST", OLLAMA_CHAT_URL, json=payload) as response:
             response.raise_for_status()
 
+            saw_done = False
             async for line in response.aiter_lines():
                 if not line:
                     continue
 
                 data = json.loads(line)
+                if data.get("error"):
+                    raise RuntimeError(f"Ollama stream error: {data['error']}")
                 text = data.get("message", {}).get("content", "")
                 if text:
                     yield text
 
                 if data.get("done"):
+                    saw_done = True
                     logger.info("ollama stream metrics=%s", _extract_metrics(data, 0))
+
+            if not saw_done:
+                raise RuntimeError("Ollama stream ended before completion")

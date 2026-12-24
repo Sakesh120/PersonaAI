@@ -20,9 +20,7 @@ logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(title="PersonaAI AI Service", version="0.1.0")
 
-# Temporary in-memory history so we can test continuity before Node stores messages.
-# Lost on restart; Node/DB will replace this later.
-_histories: dict[str, list[dict]] = {}
+# Persisted history is owned by the Node/SQLite layer and sent on each request.
 MAX_HISTORY_MESSAGES = 20
 
 
@@ -62,13 +60,28 @@ def _build_messages(request: ChatRequest, conversation_id: str) -> tuple[list[di
     if request.messages is not None:
         history = [m.model_dump() for m in request.messages]
     else:
-        history = list(_histories.get(conversation_id, []))
+        history = []
 
     history = [
         message
         for message in history
-        if isinstance(message, dict) and "role" in message and "content" in message
+        if isinstance(message, dict)
+        and "role" in message
+        and isinstance(message.get("content"), str)
+        and message["content"].strip()
     ]
+
+    # Guard against duplicating the current user message if a caller already included it.
+    deduped_tail = False
+    if (
+        history
+        and history[-1]["role"] == "user"
+        and history[-1]["content"].strip() == request.message.strip()
+    ):
+        history = history[:-1]
+        deduped_tail = True
+
+    history = history[-MAX_HISTORY_MESSAGES:]
 
     messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
 
@@ -84,10 +97,11 @@ def _build_messages(request: ChatRequest, conversation_id: str) -> tuple[list[di
 
     logger = logging.getLogger("personaai.api")
     logger.info(
-        "conversation=%s history_from_caller=%s history_count=%d",
+        "conversation=%s history_from_caller=%s history_count=%d deduped_tail=%s",
         conversation_id,
         request.messages is not None,
         len(history),
+        deduped_tail,
     )
 
     return history, messages
@@ -111,7 +125,7 @@ def chat(request: ChatRequest) -> ChatResponse:  # plain def: runs in a thread p
         raise HTTPException(status_code=400, detail="message is required")
 
     conversation_id = request.conversationId or "default"
-    history, messages = _build_messages(request, conversation_id)
+    _history, messages = _build_messages(request, conversation_id)
 
     try:
         result = chat_ollama(messages, think=request.think)
@@ -119,12 +133,8 @@ def chat(request: ChatRequest) -> ChatResponse:  # plain def: runs in a thread p
         raise HTTPException(status_code=502, detail=f"Ollama request failed: {error}")
 
     answer = result["content"]
-
-    _histories[conversation_id] = [
-        *history,
-        {"role": "user", "content": request.message},
-        {"role": "assistant", "content": answer},
-    ][-MAX_HISTORY_MESSAGES:]
+    if not answer or not answer.strip():
+        raise HTTPException(status_code=502, detail="Ollama returned an empty response")
 
     return ChatResponse(
         response=answer,
@@ -142,21 +152,11 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         raise HTTPException(status_code=400, detail="message is required")
 
     conversation_id = request.conversationId or "default"
-    history, messages = _build_messages(request, conversation_id)
+    _history, messages = _build_messages(request, conversation_id)
 
     async def event_stream():
-        parts: list[str] = []
         async for chunk in stream_ollama(messages, think=request.think):
-            parts.append(chunk)
             yield chunk
-
-        answer = "".join(parts)
-        if answer:
-            _histories[conversation_id] = [
-                *history,
-                {"role": "user", "content": request.message},
-                {"role": "assistant", "content": answer},
-            ][-MAX_HISTORY_MESSAGES:]
 
     return StreamingResponse(
         event_stream(),

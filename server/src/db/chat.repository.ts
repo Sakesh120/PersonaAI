@@ -62,7 +62,7 @@ export function listChats(): Chat[] {
   return database.prepare(`
     SELECT id, title, created_at, updated_at
     FROM chats
-    ORDER BY updated_at DESC
+    ORDER BY updated_at DESC, rowid DESC
   `).all() as Chat[];
 }
 

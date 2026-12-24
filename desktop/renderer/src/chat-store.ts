@@ -1,7 +1,10 @@
+const API_BASE_URL = (import.meta.env.VITE_API_URL || "http://127.0.0.1:3001").replace(/\/$/, "")
+
 export interface ChatMessage {
   id: number | string
   sender: "user" | "ai"
   text: string
+  status?: "complete" | "interrupted" | "error"
 }
 
 export interface ChatConversation {
@@ -12,6 +15,7 @@ export interface ChatConversation {
 }
 
 interface ChatSnapshot {
+  conversationId: string
   messages: ChatMessage[]
   isTyping: boolean
   hasStartedStreaming: boolean
@@ -19,8 +23,10 @@ interface ChatSnapshot {
 
 const listeners = new Set<() => void>()
 let activeRequest: AbortController | null = null
+let activeAssistantMessageId: string | null = null
 
 let snapshot: ChatSnapshot = {
+  conversationId: "",
   messages: [],
   isTyping: false,
   hasStartedStreaming: false,
@@ -44,8 +50,8 @@ export function getChatSnapshot(): ChatSnapshot {
   return snapshot
 }
 
-export async function listChatConversations(): Promise<ChatConversation[]> {
-  const response = await fetch("http://127.0.0.1:3001/api/chats")
+export async function listChatConversations(signal?: AbortSignal): Promise<ChatConversation[]> {
+  const response = await fetch(`${API_BASE_URL}/api/chats`, { signal })
   if (!response.ok) {
     throw new Error(`Could not load conversations (${response.status})`)
   }
@@ -53,7 +59,7 @@ export async function listChatConversations(): Promise<ChatConversation[]> {
 }
 
 export async function createChatConversation(): Promise<ChatConversation> {
-  const response = await fetch("http://127.0.0.1:3001/api/chats", {
+  const response = await fetch(`${API_BASE_URL}/api/chats`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ id: crypto.randomUUID(), title: "New chat" }),
@@ -64,9 +70,13 @@ export async function createChatConversation(): Promise<ChatConversation> {
   return response.json() as Promise<ChatConversation>
 }
 
-export async function loadChatMessages(conversationId: string): Promise<ChatMessage[]> {
+export async function loadChatMessages(
+  conversationId: string,
+  signal?: AbortSignal
+): Promise<ChatMessage[]> {
   const response = await fetch(
-    `http://127.0.0.1:3001/api/chats/${encodeURIComponent(conversationId)}/messages`
+    `${API_BASE_URL}/api/chats/${encodeURIComponent(conversationId)}/messages`,
+    { signal }
   )
   if (!response.ok) {
     throw new Error(`Could not load conversation (${response.status})`)
@@ -84,37 +94,62 @@ export async function loadChatMessages(conversationId: string): Promise<ChatMess
       id: message.id,
       sender: message.role,
       text: message.content,
+      status: "complete" as const,
     }))
 }
 
-export function setChatMessages(messages: ChatMessage[]): void {
-  publish({ ...snapshot, messages })
+export function setChatMessages(messages: ChatMessage[], conversationId?: string): void {
+  if (conversationId !== undefined && conversationId !== snapshot.conversationId) {
+    const controller = activeRequest
+    activeRequest = null
+    activeAssistantMessageId = null
+    controller?.abort()
+    publish({
+      conversationId,
+      messages,
+      isTyping: false,
+      hasStartedStreaming: false,
+    })
+    return
+  }
+
+  publish({
+    ...snapshot,
+    conversationId: conversationId ?? snapshot.conversationId,
+    messages,
+  })
 }
 
 export async function sendChatMessage(message: string, conversationId: string): Promise<void> {
-  if (snapshot.isTyping) return
+  if (snapshot.isTyping || !conversationId) return
 
   const userMessage: ChatMessage = {
     id: crypto.randomUUID(),
     sender: "user",
     text: message,
+    status: "complete",
   }
   const assistantMessageId = crypto.randomUUID()
   const controller = new AbortController()
   activeRequest = controller
+  activeAssistantMessageId = assistantMessageId
+
+  const isCurrentRequest = () =>
+    activeRequest === controller && snapshot.conversationId === conversationId
 
   publish({
+    conversationId,
     messages: [
       ...snapshot.messages,
       userMessage,
-      { id: assistantMessageId, sender: "ai", text: "" },
+      { id: assistantMessageId, sender: "ai", text: "", status: "complete" },
     ],
     isTyping: true,
     hasStartedStreaming: false,
   })
 
   try {
-    const createResponse = await fetch("http://127.0.0.1:3001/api/chats", {
+    const createResponse = await fetch(`${API_BASE_URL}/api/chats`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -132,7 +167,7 @@ export async function sendChatMessage(message: string, conversationId: string): 
     }
 
     const response = await fetch(
-      `http://127.0.0.1:3001/api/chats/${encodeURIComponent(conversationId)}/messages/stream`,
+      `${API_BASE_URL}/api/chats/${encodeURIComponent(conversationId)}/messages/stream`,
       {
         method: "POST",
         headers: {
@@ -161,45 +196,56 @@ export async function sendChatMessage(message: string, conversationId: string): 
     const reader = response.body.getReader()
     const decoder = new TextDecoder()
 
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done || !isCurrentRequest()) break
 
-      const chunk = decoder.decode(value, { stream: true })
-      if (chunk) {
-        publish({ ...snapshot, hasStartedStreaming: true })
+        const chunk = decoder.decode(value, { stream: true })
+        if (chunk && isCurrentRequest()) {
+          publish({ ...snapshot, hasStartedStreaming: true })
+          updateMessages((messages) =>
+            messages.map((chatMessage) =>
+              chatMessage.id === assistantMessageId
+                ? { ...chatMessage, text: chatMessage.text + chunk }
+                : chatMessage
+            )
+          )
+        }
+      }
+
+      const finalChunk = decoder.decode()
+      if (finalChunk && isCurrentRequest()) {
         updateMessages((messages) =>
           messages.map((chatMessage) =>
             chatMessage.id === assistantMessageId
-              ? { ...chatMessage, text: chatMessage.text + chunk }
+              ? { ...chatMessage, text: chatMessage.text + finalChunk }
               : chatMessage
           )
         )
       }
+    } finally {
+      reader.releaseLock()
     }
 
-    const finalChunk = decoder.decode()
-    if (finalChunk) {
+    if (
+      isCurrentRequest() &&
+      !snapshot.messages.find((chatMessage) => chatMessage.id === assistantMessageId)?.text.trim()
+    ) {
       updateMessages((messages) =>
         messages.map((chatMessage) =>
           chatMessage.id === assistantMessageId
-            ? { ...chatMessage, text: chatMessage.text + finalChunk }
-            : chatMessage
-        )
-      )
-    }
-
-    if (!snapshot.messages.find((chatMessage) => chatMessage.id === assistantMessageId)?.text) {
-      updateMessages((messages) =>
-        messages.map((chatMessage) =>
-          chatMessage.id === assistantMessageId
-            ? { ...chatMessage, text: "The AI service returned an empty response." }
+            ? {
+                ...chatMessage,
+                text: "The AI service returned an empty response.",
+                status: "error",
+              }
             : chatMessage
         )
       )
     }
   } catch (error) {
-    if (!controller.signal.aborted) {
+    if (!controller.signal.aborted && isCurrentRequest()) {
       const errorMessage =
         error instanceof Error ? error.message : "Could not reach the server."
       updateMessages((messages) =>
@@ -210,6 +256,7 @@ export async function sendChatMessage(message: string, conversationId: string): 
                 text: chatMessage.text
                   ? `${chatMessage.text}\n\n[Stream interrupted: ${errorMessage}]`
                   : `Sorry, I couldn't get a response. ${errorMessage}`,
+                status: "error",
               }
             : chatMessage
         )
@@ -218,7 +265,10 @@ export async function sendChatMessage(message: string, conversationId: string): 
   } finally {
     if (activeRequest === controller) {
       activeRequest = null
-      publish({ ...snapshot, isTyping: false, hasStartedStreaming: false })
+      activeAssistantMessageId = null
+      if (snapshot.conversationId === conversationId) {
+        publish({ ...snapshot, isTyping: false, hasStartedStreaming: false })
+      }
     }
   }
 }
@@ -229,11 +279,20 @@ export function stopChatResponse(): void {
   }
 
   const controller = activeRequest
+  const targetMessageId = activeAssistantMessageId
   activeRequest = null
+  activeAssistantMessageId = null
   controller.abort()
 
   publish({
     ...snapshot,
+    messages: targetMessageId
+      ? snapshot.messages.map((chatMessage) =>
+          chatMessage.id === targetMessageId
+            ? { ...chatMessage, status: "interrupted" }
+            : chatMessage
+        )
+      : snapshot.messages,
     isTyping: false,
     hasStartedStreaming: false,
   })
@@ -242,7 +301,9 @@ export function stopChatResponse(): void {
 export function clearChatMessages(): void {
   activeRequest?.abort()
   activeRequest = null
+  activeAssistantMessageId = null
   publish({
+    conversationId: "",
     messages: [],
     isTyping: false,
     hasStartedStreaming: false,
