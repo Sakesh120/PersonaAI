@@ -71,6 +71,7 @@ class OllamaTokenCountTests(unittest.TestCase):
 
     def test_unrelated_ollama_error_remains_visible(self) -> None:
         response = Mock()
+        response.status_code = 404
         response.text = "model not found"
         response.raise_for_status.side_effect = ollama_client.requests.HTTPError("model not found")
 
@@ -81,6 +82,57 @@ class OllamaTokenCountTests(unittest.TestCase):
                     model="missing-model",
                     num_ctx=512,
                 )
+
+    def test_ollama_040_available_context_size_error_is_classified_with_counts(self) -> None:
+        response = Mock()
+        response.status_code = 400
+        response.text = (
+            '{"error":"request (5855 tokens) exceeds the available context size (4096 tokens), try increasing it"}'
+        )
+        response.raise_for_status.side_effect = ollama_client.requests.HTTPError("400 Client Error")
+
+        with patch.object(ollama_client.requests, "post", return_value=response):
+            with self.assertRaises(PromptTooLongError) as ctx:
+                ollama_client.count_prompt_tokens(
+                    [{"role": "user", "content": "very large prompt"}],
+                    model="qwen3.5:9b",
+                    num_ctx=4096,
+                )
+
+        self.assertEqual(ctx.exception.prompt_tokens, 5855)
+        self.assertEqual(ctx.exception.context_limit, 4096)
+
+    def test_chat_ollama_classifies_overflow_and_forwards_format_and_truncate(self) -> None:
+        response = Mock()
+        response.status_code = 400
+        response.text = (
+            '{"error":"request (3100 tokens) exceeds the available context size (2048 tokens), try increasing it"}'
+        )
+        response.raise_for_status.side_effect = ollama_client.requests.HTTPError("400 Client Error")
+
+        with patch.object(ollama_client.requests, "post", return_value=response) as post:
+            with self.assertRaises(PromptTooLongError) as ctx:
+                ollama_client.chat_ollama(
+                    [{"role": "user", "content": "huge"}],
+                    model="qwen3.5:9b",
+                    num_ctx=2048,
+                    truncate=False,
+                    response_format="json",
+                )
+
+        self.assertEqual(ctx.exception.prompt_tokens, 3100)
+        payload = post.call_args.kwargs["json"]
+        self.assertIs(payload["truncate"], False)
+        self.assertEqual(payload["format"], "json")
+
+    def test_context_canceled_and_invalid_option_are_not_overflow(self) -> None:
+        for detail in (
+            '{"error":"context canceled"}',
+            '{"error":"model \'missing\' not found"}',
+            '{"error":"internal server error"}',
+            '{"error":"invalid num_ctx option"}',
+        ):
+            self.assertFalse(ollama_client.is_context_overflow_error(detail, 500))
 
 
 if __name__ == "__main__":

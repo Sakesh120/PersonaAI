@@ -457,4 +457,144 @@ describe("chat continuity API", () => {
     const chats = (await listRes.json()) as Array<{ id: string }>;
     expect(chats.map((chat) => chat.id)).toEqual(["older", "newer"]);
   });
+
+  it("records failed archive jobs without overwriting valid memory and retries cleanly", async () => {
+    await fetch(`${apiUrl}/api/chats`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "conv-retry", title: "Retry test" }),
+    });
+
+    // Seed 8 messages and one valid existing archive chunk.
+    const insertMessage = database.prepare(
+      "INSERT INTO messages (id, content, role, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)"
+    );
+    for (let i = 0; i < 8; i += 1) {
+      insertMessage.run(
+        `retry-msg-${i}`,
+        `Message ${i}`,
+        i % 2 === 0 ? "user" : "ai",
+        "conv-retry",
+        new Date(Date.UTC(2026, 11, 26, 10, 0, i)).toISOString(),
+      );
+    }
+
+    const { saveArchiveChunks, getConversationArchive } = await import(
+      "../services/memory/persistent-memory.service.js"
+    );
+    const { getChatMessages } = await import("../db/chat.repository.js");
+    const { updateConversationArchive } = await import("./chat.js");
+    const { getArchiveJob } = await import("../db/archive-jobs.repository.js");
+    const { AIServiceClient } = await import("../services/ai-service.client.js");
+
+    saveArchiveChunks(
+      "conv-retry",
+      [{
+        topic: "Stable decision",
+        summary: "Keep SQLite local storage.",
+        importantFacts: ["Database is local."],
+        decisions: ["Use SQLite."],
+        reasoning: ["No cloud dependency."],
+        constraints: [],
+        unresolvedQuestions: [],
+        sourceStartIndex: 0,
+        sourceEndIndex: 1,
+      }],
+      getChatMessages("conv-retry"),
+    );
+
+    // 1. Timeout failure
+    const timeoutClient = {
+      generateConversationArchive: async () => {
+        throw new Error("Ollama archive generation timed out after 300s");
+      },
+      embedTexts: async () => [],
+    } as unknown as InstanceType<typeof AIServiceClient>;
+    expect(await updateConversationArchive("conv-retry", { force: true, client: timeoutClient })).toBe(false);
+    expect(getConversationArchive("conv-retry")[0].summary).toBe("Keep SQLite local storage.");
+    expect(getConversationArchive("conv-retry")[0].revision).toBe(1);
+    const afterTimeout = getArchiveJob("conv-retry");
+    expect(afterTimeout?.status).toBe("failed");
+    expect(afterTimeout?.attempts).toBe(1);
+    expect(afterTimeout?.lastError).toContain("timed out");
+
+    // 2. Invalid JSON failure
+    const invalidJsonClient = {
+      generateConversationArchive: async () => {
+        throw new Error("AI service request failed for /api/memory/archive: 502 Ollama returned invalid archive JSON");
+      },
+      embedTexts: async () => [],
+    } as unknown as InstanceType<typeof AIServiceClient>;
+    expect(await updateConversationArchive("conv-retry", { force: true, client: invalidJsonClient })).toBe(false);
+    expect(getConversationArchive("conv-retry")[0].revision).toBe(1);
+    expect(getArchiveJob("conv-retry")?.attempts).toBe(2);
+
+    // 3. Exhausted after max_attempts (3)
+    const offlineClient = {
+      generateConversationArchive: async () => {
+        throw new Error("fetch failed: connection refused");
+      },
+      embedTexts: async () => [],
+    } as unknown as InstanceType<typeof AIServiceClient>;
+    expect(await updateConversationArchive("conv-retry", { force: true, client: offlineClient })).toBe(false);
+    expect(getArchiveJob("conv-retry")?.status).toBe("exhausted");
+    expect(getArchiveJob("conv-retry")?.attempts).toBe(3);
+
+    // 4. Invalid DB write payload leaves previous valid memory intact
+    const badChunkClient = {
+      generateConversationArchive: async () => ({
+        conversationId: "conv-retry",
+        chunks: [{
+          topic: "Stable decision",
+          summary: "",
+          importantFacts: [],
+          decisions: [],
+          reasoning: [],
+          constraints: [],
+          unresolvedQuestions: [],
+          sourceStartIndex: 0,
+          sourceEndIndex: 1,
+          status: "current" as const,
+        }],
+      }),
+      embedTexts: async () => [],
+    } as unknown as InstanceType<typeof AIServiceClient>;
+    expect(await updateConversationArchive("conv-retry", { force: true, client: badChunkClient })).toBe(false);
+    expect(getConversationArchive("conv-retry")[0].summary).toBe("Keep SQLite local storage.");
+    expect(getConversationArchive("conv-retry")[0].revision).toBe(1);
+
+    // Jobs endpoint surfaces the failed/exhausted job cleanly
+    const jobsRes = await fetch(`${apiUrl}/api/memory/archive-jobs?status=exhausted`);
+    expect(jobsRes.status).toBe(200);
+    const jobsBody = (await jobsRes.json()) as { jobs: Array<{ conversationId: string; status: string }> };
+    expect(jobsBody.jobs.some((job) => job.conversationId === "conv-retry")).toBe(true);
+
+    // 5. Successful recovery creates a single revision increment without duplicates
+    const okClient = {
+      generateConversationArchive: async () => ({
+        conversationId: "conv-retry",
+        chunks: [{
+          topic: "Stable decision",
+          summary: "Keep SQLite local storage with transactional migrations.",
+          importantFacts: ["Database is local."],
+          decisions: ["Use SQLite."],
+          reasoning: ["No cloud dependency."],
+          constraints: [],
+          unresolvedQuestions: [],
+          sourceStartIndex: 0,
+          sourceEndIndex: 7,
+          status: "current" as const,
+        }],
+      }),
+      embedTexts: async () => {
+        throw new Error("no embedding model");
+      },
+    } as unknown as InstanceType<typeof AIServiceClient>;
+    expect(await updateConversationArchive("conv-retry", { force: true, client: okClient })).toBe(true);
+    const updated = getConversationArchive("conv-retry");
+    expect(updated).toHaveLength(1);
+    expect(updated[0].revision).toBe(2);
+    expect(updated[0].sourceEndIndex).toBe(7);
+    expect(getArchiveJob("conv-retry")?.status).toBe("succeeded");
+  });
 });

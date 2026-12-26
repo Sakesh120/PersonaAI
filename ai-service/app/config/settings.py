@@ -49,5 +49,9 @@ class Settings:
         os.getenv("OLLAMA_TIMEOUT", "120")
     )
 
+    archive_timeout: int = int(
+        os.getenv("OLLAMA_ARCHIVE_TIMEOUT", "300")
+    )
+
 
 settings = Settings()

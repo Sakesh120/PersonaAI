@@ -198,6 +198,33 @@ class ContextManagerTests(unittest.TestCase):
             24,
         )
 
+    def test_binary_search_and_memoization_avoid_linear_token_count_calls(self) -> None:
+        many_lines = ["Context:"] + [f"line {i} alpha beta gamma delta" for i in range(40)]
+        messages = [
+            {"role": "system", "content": "Rules"},
+            {"role": "system", "content": "\n".join(many_lines)},
+            {"role": "user", "content": "current"},
+        ]
+        seen_calls = 0
+
+        def counting(candidate: list[dict]) -> int:
+            nonlocal seen_calls
+            seen_calls += 1
+            return count_test_tokens(candidate)
+
+        allocation = self.manager.allocate(
+            messages,
+            num_ctx=120,
+            response_reserve=10,
+            token_counter=counting,
+        )
+
+        self.assertLessEqual(allocation.input_tokens, allocation.available_input_budget)
+        self.assertGreater(allocation.trimmed_optional_context_lines, 0)
+        # Linear trimming would take ~20+ calls; binary search should stay well under 12.
+        self.assertLessEqual(seen_calls, 10)
+        self.assertEqual(allocation.token_count_calls, seen_calls)
+
 
 if __name__ == "__main__":
     unittest.main()

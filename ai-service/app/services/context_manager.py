@@ -10,6 +10,17 @@ CONTEXT_SAFETY_MARGIN = 32
 class PromptTooLongError(Exception):
     """The tokenizer backend could not process a prompt larger than its context."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        prompt_tokens: int | None = None,
+        context_limit: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.prompt_tokens = prompt_tokens
+        self.context_limit = context_limit
+
 
 class ContextBudgetError(ValueError):
     """Mandatory prompt content cannot fit while preserving generation capacity."""
@@ -26,6 +37,9 @@ class ContextAllocation:
     dropped_history_messages: int
     trimmed_optional_context_lines: int
     removed_optional_context_messages: int
+    token_count_calls: int = 0
+    cache_hits: int = 0
+    overflow_errors: int = 0
 
 
 TokenCounter = Callable[[list[dict]], int]
@@ -44,14 +58,18 @@ class ContextManager:
         num_ctx: int,
         response_reserve: int,
         token_counter: TokenCounter,
+        extra_safety_margin: int = 0,
     ) -> ContextAllocation:
         if num_ctx <= 0:
             raise ValueError("num_ctx must be positive")
         if response_reserve < 0:
             raise ValueError("response_reserve must not be negative")
+        if extra_safety_margin < 0:
+            raise ValueError("extra_safety_margin must not be negative")
 
+        effective_margin = self._safety_margin + extra_safety_margin
         input_budget = num_ctx - response_reserve
-        available_input_budget = input_budget - self._safety_margin
+        available_input_budget = input_budget - effective_margin
         if available_input_budget <= 0:
             raise ContextBudgetError(
                 "The configured context window cannot preserve the response reserve "
@@ -68,6 +86,11 @@ class ContextManager:
         optional_context = [m for m in prior_messages if m.get("role") == "system"]
         history = [m for m in prior_messages if m.get("role") != "system"]
 
+        count_cache: dict[tuple[tuple[str, str], ...], tuple[int | None, int | None]] = {}
+        token_count_calls = 0
+        cache_hits = 0
+        overflow_errors = 0
+
         def assemble() -> list[dict]:
             return [
                 *mandatory_system,
@@ -76,48 +99,177 @@ class ContextManager:
                 current_query,
             ]
 
-        def count_if_processable(candidate: list[dict]) -> int | None:
+        def count_with_meta(candidate: list[dict]) -> tuple[int | None, int | None]:
+            nonlocal token_count_calls, cache_hits, overflow_errors
+            key = tuple(
+                (str(message.get("role", "")), str(message.get("content", "")))
+                for message in candidate
+            )
+            if key in count_cache:
+                cache_hits += 1
+                return count_cache[key]
+
+            token_count_calls += 1
             try:
                 count = token_counter(candidate)
-            except PromptTooLongError:
-                return None
+            except PromptTooLongError as error:
+                overflow_errors += 1
+                observed = (
+                    error.prompt_tokens
+                    if isinstance(error.prompt_tokens, int) and error.prompt_tokens >= 0
+                    else None
+                )
+                result = (None, observed)
+                count_cache[key] = result
+                return result
             if isinstance(count, bool) or not isinstance(count, int) or count < 0:
                 raise ValueError("token_counter must return a non-negative integer")
-            return count
+            result = (count, count)
+            count_cache[key] = result
+            return result
+
+        def build_result(
+            final_messages: list[dict],
+            input_tokens: int,
+            dropped_history_messages: int,
+            trimmed_context_lines: int,
+            removed_context_messages: int,
+        ) -> ContextAllocation:
+            return ContextAllocation(
+                messages=final_messages,
+                input_tokens=input_tokens,
+                input_budget=input_budget,
+                available_input_budget=available_input_budget,
+                response_reserve=response_reserve,
+                safety_margin=effective_margin,
+                dropped_history_messages=dropped_history_messages,
+                trimmed_optional_context_lines=trimmed_context_lines,
+                removed_optional_context_messages=removed_context_messages,
+                token_count_calls=token_count_calls,
+                cache_hits=cache_hits,
+                overflow_errors=overflow_errors,
+            )
+
+        def estimate_line_prefix(
+            lines: list[str],
+            low: int,
+            high: int,
+            base_tokens: int,
+            known_count: int,
+            known_tokens: int | None,
+            cum_chars: list[int],
+        ) -> int:
+            if (
+                known_tokens is not None
+                and known_tokens > base_tokens
+                and known_count > 0
+                and cum_chars[known_count] > 0
+            ):
+                msg_budget = available_input_budget - base_tokens
+                msg_tokens = known_tokens - base_tokens
+                target_chars = int(cum_chars[known_count] * (msg_budget / msg_tokens) * 0.94)
+                candidate_keep = low
+                for idx in range(low, high + 1):
+                    if cum_chars[idx] <= target_chars:
+                        candidate_keep = idx
+                    else:
+                        break
+                return candidate_keep
+            return (low + high) // 2
 
         trimmed_context_lines = 0
         removed_context_messages = 0
 
-        input_tokens = count_if_processable(assemble())
+        initial_candidate = assemble()
+        input_tokens, prev_observed = count_with_meta(initial_candidate)
         if input_tokens is not None and input_tokens <= available_input_budget:
-            return self._result(
-                assemble(), input_tokens, available_input_budget, response_reserve,
-                0, trimmed_context_lines, removed_context_messages, input_budget,
-            )
+            return build_result(initial_candidate, input_tokens, 0, 0, 0)
 
         # Additional system messages are optional context in the active chat builder.
+        # Drop an overflowing message whole first (O(1)). If dropping that single message
+        # fits, jump directly to a character-proportional prefix using exact token counts
+        # (including prompt_tokens reported by Ollama overflow errors), then verify with
+        # Ollama before accepting.
         for context_index in range(len(optional_context) - 1, -1, -1):
             context_message = optional_context[context_index]
-            while context_message["content"].strip():
-                lines = context_message["content"].splitlines(keepends=True)
-                if len(lines) > 1:
-                    context_message["content"] = "".join(lines[:-1]).rstrip()
-                else:
-                    context_message["content"] = ""
-                trimmed_context_lines += 1
-                if not context_message["content"]:
-                    optional_context.pop(context_index)
-                    removed_context_messages += 1
+            original_content = context_message["content"]
+            if not original_content.strip():
+                optional_context.pop(context_index)
+                continue
+            original_lines = original_content.splitlines(keepends=True)
 
-                input_tokens = count_if_processable(assemble())
-                if input_tokens is not None and input_tokens <= available_input_budget:
-                    return self._result(
-                        assemble(), input_tokens, available_input_budget, response_reserve,
-                        0, trimmed_context_lines, removed_context_messages, input_budget,
-                    )
+            context_message["content"] = ""
+            without_message = assemble()
+            without_count, without_observed = count_with_meta(without_message)
+
+            if without_count is None or without_count > available_input_budget:
+                # Removing this entire optional context message is still not enough.
+                trimmed_context_lines += len(original_lines)
+                removed_context_messages += 1
+                optional_context.pop(context_index)
+                prev_observed = without_observed
+                continue
+
+            # Boundary lies inside this message.
+            cum_chars = [0]
+            for line in original_lines:
+                cum_chars.append(cum_chars[-1] + len(line))
+
+            msg_budget = available_input_budget - without_count
+            best_keep = 0
+            best_count = without_count
+            low = 1
+            high = len(original_lines) - 1
+            known_count = len(original_lines)
+            known_tokens = prev_observed
+            while low <= high:
+                mid = estimate_line_prefix(
+                    original_lines,
+                    low,
+                    high,
+                    without_count,
+                    known_count,
+                    known_tokens,
+                    cum_chars,
+                )
+                prefix = "".join(original_lines[:mid]).rstrip()
+                context_message["content"] = prefix
+                candidate = assemble()
+                candidate_count, candidate_observed = count_with_meta(candidate)
+                if candidate_count is not None and candidate_count <= available_input_budget:
+                    best_keep = mid
+                    best_count = candidate_count
+                    # Accept immediately once verified within budget and utilizing >=80%
+                    # of the optional-context budget, avoiding extra expensive prefills.
+                    if (
+                        mid == high
+                        or msg_budget <= 0
+                        or (candidate_count - without_count) >= int(msg_budget * 0.8)
+                    ):
+                        break
+                    low = mid + 1
+                else:
+                    high = mid - 1
+                    known_count = mid
+                    known_tokens = candidate_observed
+
+            trimmed_context_lines += len(original_lines) - best_keep
+            if best_keep == 0:
+                context_message["content"] = ""
+                optional_context.pop(context_index)
+                removed_context_messages += 1
+            else:
+                context_message["content"] = "".join(original_lines[:best_keep]).rstrip()
+            return build_result(
+                assemble(),
+                best_count,
+                0,
+                trimmed_context_lines,
+                removed_context_messages,
+            )
 
         mandatory_messages = [*mandatory_system, current_query]
-        mandatory_tokens = count_if_processable(mandatory_messages)
+        mandatory_tokens, _ = count_with_meta(mandatory_messages)
         if mandatory_tokens is None:
             detail = "System instructions and the current user query exceed the configured context window."
             raise ContextBudgetError(detail)
@@ -131,13 +283,13 @@ class ContextManager:
 
         best_history_length = 0
         best_count = mandatory_tokens
-        low = 0
+        low = 1
         high = len(history)
         while low <= high:
             history_length = (low + high) // 2
-            selected_history = history[-history_length:] if history_length else []
+            selected_history = history[-history_length:]
             candidate = [*mandatory_system, *optional_context, *selected_history, current_query]
-            candidate_count = count_if_processable(candidate)
+            candidate_count, _ = count_with_meta(candidate)
             if candidate_count is not None and candidate_count <= available_input_budget:
                 best_history_length = history_length
                 best_count = candidate_count
@@ -147,36 +299,10 @@ class ContextManager:
 
         selected_history = history[-best_history_length:] if best_history_length else []
         dropped_history_messages = len(history) - best_history_length
-        return self._result(
+        return build_result(
             [*mandatory_system, *optional_context, *selected_history, current_query],
             best_count,
-            available_input_budget,
-            response_reserve,
             dropped_history_messages,
             trimmed_context_lines,
             removed_context_messages,
-            input_budget,
-        )
-
-    def _result(
-        self,
-        messages: list[dict],
-        input_tokens: int,
-        available_input_budget: int,
-        response_reserve: int,
-        dropped_history_messages: int,
-        trimmed_optional_context_lines: int,
-        removed_optional_context_messages: int,
-        input_budget: int,
-    ) -> ContextAllocation:
-        return ContextAllocation(
-            messages=messages,
-            input_tokens=input_tokens,
-            input_budget=input_budget,
-            available_input_budget=available_input_budget,
-            response_reserve=response_reserve,
-            safety_margin=self._safety_margin,
-            dropped_history_messages=dropped_history_messages,
-            trimmed_optional_context_lines=trimmed_optional_context_lines,
-            removed_optional_context_messages=removed_optional_context_messages,
         )

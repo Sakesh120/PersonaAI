@@ -24,6 +24,11 @@ import {
   listLocalDocuments,
   searchLocalDocuments,
 } from "./repositories/local-document.repository.js";
+import {
+  getArchiveJobCounts,
+  listArchiveJobs,
+  type ArchiveJobStatus,
+} from "./db/archive-jobs.repository.js";
 import type { DocumentChunkInput } from "./repositories/local-document.repository.js";
 
 export const app = express();
@@ -303,7 +308,23 @@ app.post("/api/memory/search", async (req, res, next) => {
 });
 
 app.get("/api/memory/stats", (_req, res) => {
-  res.json({ ...getMemoryCounts(), ...getDocumentCounts() });
+  res.json({
+    ...getMemoryCounts(),
+    ...getDocumentCounts(),
+    archiveJobs: getArchiveJobCounts(),
+  });
+});
+
+app.get("/api/memory/archive-jobs", (req, res) => {
+  const rawStatus = req.query.status;
+  const allowedStatuses = new Set<ArchiveJobStatus>(["pending", "succeeded", "failed", "exhausted"]);
+  if (rawStatus !== undefined) {
+    if (typeof rawStatus !== "string" || !allowedStatuses.has(rawStatus as ArchiveJobStatus)) {
+      return res.status(400).json({ error: "status must be pending, succeeded, failed, or exhausted" });
+    }
+    return res.json({ jobs: listArchiveJobs(rawStatus as ArchiveJobStatus) });
+  }
+  res.json({ jobs: listArchiveJobs() });
 });
 
 app.post("/api/tools/execute", async (req, res, next) => {

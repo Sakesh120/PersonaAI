@@ -23,7 +23,7 @@ from app.services.ollama_client import (
     embed_texts,
     stream_ollama,
 )
-from app.services.context_manager import ContextBudgetError, ContextManager
+from app.services.context_manager import ContextAllocation, ContextBudgetError, ContextManager, PromptTooLongError
 from app.services.runtime_config import GenerationConfig, runtime_config
 
 logging.basicConfig(level=logging.INFO)
@@ -33,6 +33,7 @@ app.include_router(models_router)
 
 # Persisted history is owned by the Node/SQLite layer and sent on each request.
 MAX_HISTORY_MESSAGES = 20
+MAX_OVERFLOW_RETRIES = 3
 context_manager = ContextManager()
 
 
@@ -134,25 +135,58 @@ def _build_messages(request: ChatRequest, conversation_id: str) -> tuple[list[di
     return history, messages
 
 
+def _next_overflow_margin(
+    current_extra_margin: int,
+    allocation: ContextAllocation,
+    error: PromptTooLongError,
+    num_ctx: int,
+) -> int:
+    step = max(64, int(num_ctx * 0.1))
+    if error.prompt_tokens is not None and error.context_limit is not None:
+        observed_excess = error.prompt_tokens - (error.context_limit - allocation.response_reserve)
+        if observed_excess > 0:
+            step = max(step, observed_excess + 16)
+    return current_extra_margin + step
+
+
 def _prepare_messages(
     request: ChatRequest,
     conversation_id: str,
     generation_config: GenerationConfig,
-) -> tuple[list[dict], list[dict]]:
+    *,
+    extra_safety_margin: int = 0,
+    return_allocation: bool = False,
+) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], ContextAllocation]:
+    build_started = time.perf_counter()
     history, messages = _build_messages(request, conversation_id)
+    build_ms = (time.perf_counter() - build_started) * 1000
+
+    token_count_total_ms = 0.0
+    token_count_invocations = 0
+
+    def timed_counter(candidate: list[dict]) -> int:
+        nonlocal token_count_total_ms, token_count_invocations
+        call_started = time.perf_counter()
+        token_count_invocations += 1
+        try:
+            return count_prompt_tokens(
+                candidate,
+                model=generation_config.model,
+                num_ctx=generation_config.num_ctx,
+                think=request.think,
+                keep_alive=generation_config.keep_alive,
+            )
+        finally:
+            token_count_total_ms += (time.perf_counter() - call_started) * 1000
+
     allocation_started = time.perf_counter()
     try:
         allocation = context_manager.allocate(
             messages,
             num_ctx=generation_config.num_ctx,
             response_reserve=generation_config.num_predict,
-            token_counter=lambda candidate: count_prompt_tokens(
-                candidate,
-                model=generation_config.model,
-                num_ctx=generation_config.num_ctx,
-                think=request.think,
-                keep_alive=generation_config.keep_alive,
-            ),
+            token_counter=timed_counter,
+            extra_safety_margin=extra_safety_margin,
         )
     except ContextBudgetError as error:
         raise HTTPException(status_code=413, detail=str(error)) from error
@@ -162,12 +196,15 @@ def _prepare_messages(
             detail=f"Could not validate chat context with Ollama: {error}",
         ) from error
 
+    allocation_ms = (time.perf_counter() - allocation_started) * 1000
     logging.getLogger("personaai.api").info(
-        "context conversation=%s input_tokens=%d input_budget=%d usable_input_budget=%d "
-        "response_reserve=%d "
-        "safety_margin=%d history_dropped=%d context_lines_trimmed=%d "
-        "context_messages_removed=%d prompt_assembly_ms=%.2f sources=%s",
+        "context conversation=%s model=%s num_ctx=%d input_tokens=%d input_budget=%d usable_input_budget=%d "
+        "response_reserve=%d safety_margin=%d history_dropped=%d context_lines_trimmed=%d "
+        "context_messages_removed=%d prompt_build_ms=%.2f token_count_calls=%d token_count_cache_hits=%d "
+        "token_count_overflows=%d token_count_total_ms=%.2f prompt_assembly_ms=%.2f sources=%s",
         conversation_id,
+        generation_config.model,
+        generation_config.num_ctx,
         allocation.input_tokens,
         allocation.input_budget,
         allocation.available_input_budget,
@@ -176,13 +213,20 @@ def _prepare_messages(
         allocation.dropped_history_messages,
         allocation.trimmed_optional_context_lines,
         allocation.removed_optional_context_messages,
-        (time.perf_counter() - allocation_started) * 1000,
+        build_ms,
+        token_count_invocations,
+        allocation.cache_hits,
+        allocation.overflow_errors,
+        token_count_total_ms,
+        allocation_ms + build_ms,
         [
             message["content"].split(":", 1)[0]
             for message in allocation.messages
             if message.get("role") == "system" and message.get("content") != SYSTEM_PROMPT
         ],
     )
+    if return_allocation:
+        return history, allocation.messages, allocation
     return history, allocation.messages
 
 
@@ -216,23 +260,61 @@ def chat(request: ChatRequest) -> ChatResponse:  # plain def: runs in a thread p
         raise HTTPException(status_code=400, detail="message is required")
 
     conversation_id = request.conversationId or "default"
+    logger = logging.getLogger("personaai.api")
 
     with runtime_config.acquire_generation() as gen_cfg:
-        _history, messages = _prepare_messages(request, conversation_id, gen_cfg)
-        try:
-            result = chat_ollama(
-                messages,
-                think=request.think,
-                model=gen_cfg.model,
-                num_ctx=gen_cfg.num_ctx,
-                keep_alive=gen_cfg.keep_alive,
-                options={
-                    "temperature": gen_cfg.temperature,
-                    "num_predict": gen_cfg.num_predict,
-                },
+        extra_safety_margin = 0
+        allocation: ContextAllocation | None = None
+        messages: list[dict] = []
+
+        for attempt in range(MAX_OVERFLOW_RETRIES + 1):
+            prepared = _prepare_messages(
+                request,
+                conversation_id,
+                gen_cfg,
+                extra_safety_margin=extra_safety_margin,
+                return_allocation=True,
             )
-        except requests.RequestException as error:
-            raise HTTPException(status_code=502, detail=f"Ollama request failed: {error}")
+            _history, messages, allocation = prepared  # type: ignore[misc]
+            try:
+                result = chat_ollama(
+                    messages,
+                    think=request.think,
+                    model=gen_cfg.model,
+                    num_ctx=gen_cfg.num_ctx,
+                    keep_alive=gen_cfg.keep_alive,
+                    truncate=False,
+                    options={
+                        "temperature": gen_cfg.temperature,
+                        "num_predict": gen_cfg.num_predict,
+                    },
+                )
+                break
+            except PromptTooLongError as overflow_error:
+                if attempt >= MAX_OVERFLOW_RETRIES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"Prompt still exceeded the context window after "
+                            f"{MAX_OVERFLOW_RETRIES} retries: {overflow_error}"
+                        ),
+                    ) from overflow_error
+                extra_safety_margin = _next_overflow_margin(
+                    extra_safety_margin,
+                    allocation,
+                    overflow_error,
+                    gen_cfg.num_ctx,
+                )
+                logger.warning(
+                    "chat overflow retry conversation=%s attempt=%d/%d extra_safety_margin=%d error=%s",
+                    conversation_id,
+                    attempt + 1,
+                    MAX_OVERFLOW_RETRIES,
+                    extra_safety_margin,
+                    overflow_error,
+                )
+            except requests.RequestException as error:
+                raise HTTPException(status_code=502, detail=f"Ollama request failed: {error}")
 
         answer = result["content"]
         if not answer or not answer.strip():
@@ -254,6 +336,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         raise HTTPException(status_code=400, detail="message is required")
 
     conversation_id = request.conversationId or "default"
+    logger = logging.getLogger("personaai.api")
     generation = runtime_config.acquire_generation()
     gen_cfg = generation.__enter__()
     generation_released = False
@@ -264,34 +347,82 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
             generation.__exit__(None, None, None)
             generation_released = True
 
+    first_chunk: str | None = None
+    stream_iter = None
     prepared = False
     try:
-        _history, messages = await asyncio.to_thread(
-            _prepare_messages,
-            request,
-            conversation_id,
-            gen_cfg,
-        )
-        prepared = True
-    finally:
-        if not prepared:
-            release_generation()
-
-    async def event_stream():
-        try:
-            async for chunk in stream_ollama(
+        extra_safety_margin = 0
+        for attempt in range(MAX_OVERFLOW_RETRIES + 1):
+            prep_result = await asyncio.to_thread(
+                _prepare_messages,
+                request,
+                conversation_id,
+                gen_cfg,
+                extra_safety_margin=extra_safety_margin,
+                return_allocation=True,
+            )
+            _history, messages, allocation = prep_result  # type: ignore[misc]
+            stream_iter = stream_ollama(
                 messages,
                 think=request.think,
                 model=gen_cfg.model,
                 num_ctx=gen_cfg.num_ctx,
                 keep_alive=gen_cfg.keep_alive,
+                truncate=False,
                 options={
                     "temperature": gen_cfg.temperature,
                     "num_predict": gen_cfg.num_predict,
                 },
-            ):
-                yield chunk
+            )
+            try:
+                first_chunk = await stream_iter.__anext__()
+                prepared = True
+                break
+            except StopAsyncIteration:
+                first_chunk = None
+                prepared = True
+                break
+            except PromptTooLongError as overflow_error:
+                await stream_iter.aclose()
+                stream_iter = None
+                if attempt >= MAX_OVERFLOW_RETRIES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=(
+                            f"Streaming prompt still exceeded the context window after "
+                            f"{MAX_OVERFLOW_RETRIES} retries: {overflow_error}"
+                        ),
+                    ) from overflow_error
+                extra_safety_margin = _next_overflow_margin(
+                    extra_safety_margin,
+                    allocation,
+                    overflow_error,
+                    gen_cfg.num_ctx,
+                )
+                logger.warning(
+                    "stream overflow retry conversation=%s attempt=%d/%d extra_safety_margin=%d error=%s",
+                    conversation_id,
+                    attempt + 1,
+                    MAX_OVERFLOW_RETRIES,
+                    extra_safety_margin,
+                    overflow_error,
+                )
+    finally:
+        if not prepared:
+            if stream_iter is not None:
+                await stream_iter.aclose()
+            release_generation()
+
+    async def event_stream():
+        try:
+            if first_chunk is not None:
+                yield first_chunk
+            if stream_iter is not None:
+                async for chunk in stream_iter:
+                    yield chunk
         finally:
+            if stream_iter is not None:
+                await stream_iter.aclose()
             release_generation()
 
     response_created = False
@@ -309,7 +440,52 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         return response
     finally:
         if not response_created:
+            if stream_iter is not None:
+                await stream_iter.aclose()
             release_generation()
+
+
+def _build_archive_json_schema(source_indices: list[int]) -> dict:
+    index_schema: dict = {"type": "integer", "enum": source_indices}
+    string_array_schema: dict = {"type": "array", "items": {"type": "string"}}
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "properties": {
+            "chunks": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "topic": {"type": "string"},
+                        "summary": {"type": "string"},
+                        "importantFacts": string_array_schema,
+                        "decisions": string_array_schema,
+                        "reasoning": string_array_schema,
+                        "constraints": string_array_schema,
+                        "unresolvedQuestions": string_array_schema,
+                        "sourceStartIndex": index_schema,
+                        "sourceEndIndex": index_schema,
+                        "status": {"type": "string", "enum": ["current", "superseded"]},
+                    },
+                    "required": [
+                        "topic",
+                        "summary",
+                        "importantFacts",
+                        "decisions",
+                        "reasoning",
+                        "constraints",
+                        "unresolvedQuestions",
+                        "sourceStartIndex",
+                        "sourceEndIndex",
+                        "status",
+                    ],
+                },
+            }
+        },
+        "required": ["chunks"],
+    }
 
 
 @app.post("/api/memory/archive")
@@ -317,55 +493,100 @@ def generate_conversation_archive(request: ArchiveRequest) -> dict:
     """Create validated, topic-oriented archive updates without mutating persisted data."""
     from app.services.ollama_client import chat_ollama
 
+    logger = logging.getLogger("personaai.archive")
+    source_indices_list = sorted({message.sourceIndex for message in request.messages})
+    source_indices = set(source_indices_list)
     conversation = "\n".join(
         f"[{message.sourceIndex}] {message.role}: {message.content}"
         for message in request.messages
     )
     prompt = (
-        "Extract only durable, useful conversational knowledge. Return a JSON object with "
-        'a "chunks" array. Each chunk must have topic, summary, importantFacts, decisions, '
-        "reasoning, constraints, unresolvedQuestions, sourceStartIndex, sourceEndIndex, "
-        'and status ("current" or "superseded"). Make separate chunks for unrelated topics. '
-        "Preserve the reasons behind decisions. Do not invent details, do not summarize casual "
-        "small talk, and keep each summary self-contained. sourceStartIndex and sourceEndIndex "
-        "must be message indexes shown in the transcript. Existing topics to update when "
-        "applicable: "
+        "Extract durable knowledge as concise JSON topic chunks. "
+        "Separate unrelated topics (at most 3 chunks). "
+        "Keep each summary to 1 short sentence and each list to at most 2 concise strings; "
+        "use [] when empty. Skip small talk and do not invent details. "
+        "Preserve reasons for decisions. "
+        f"sourceStartIndex and sourceEndIndex must be integer message IDs from {source_indices_list}. "
+        f"Existing topics to reuse/update when applicable: "
         f"{json.dumps(request.existingTopics, ensure_ascii=False)}\n\n"
-        f"Conversation {request.conversationId}:\n{conversation}"
+        f"{conversation}"
     )
+    archive_schema = _build_archive_json_schema(source_indices_list)
+    started_at = time.perf_counter()
+
     cfg = runtime_config.acquire_generation()
     with cfg as generation_config:
-        result = chat_ollama(
-            [
-                {
-                    "role": "system",
-                    "content": "You create accurate local conversation memory. Output JSON only.",
+        try:
+            result = chat_ollama(
+                [
+                    {
+                        "role": "system",
+                        "content": "You extract accurate, concise conversation memory. Output JSON only.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                think=False,
+                response_format=archive_schema,
+                truncate=False,
+                timeout=settings.archive_timeout,
+                options={
+                    "temperature": 0,
+                    "num_ctx": generation_config.num_ctx,
+                    "num_predict": min(generation_config.num_predict, 700),
                 },
-                {"role": "user", "content": prompt},
-            ],
-            options={
-                "temperature": 0,
-                "num_ctx": generation_config.num_ctx,
-                "num_predict": min(generation_config.num_predict, 1200),
-            },
-            model=generation_config.model,
-            num_ctx=generation_config.num_ctx,
-            keep_alive=generation_config.keep_alive,
+                model=generation_config.model,
+                num_ctx=generation_config.num_ctx,
+                keep_alive=generation_config.keep_alive,
+            )
+        except PromptTooLongError as error:
+            raise HTTPException(status_code=413, detail=str(error)) from error
+        except requests.Timeout as error:
+            raise HTTPException(
+                status_code=504,
+                detail=f"Ollama archive generation timed out after {settings.archive_timeout}s",
+            ) from error
+        except requests.RequestException as error:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Ollama archive request failed: {error}",
+            ) from error
+
+    elapsed_ms = (time.perf_counter() - started_at) * 1000
+    metrics = result.get("metrics") or {}
+    done_reason = result.get("done_reason")
+    if done_reason == "length":
+        logger.warning(
+            "archive truncated conversation=%s model=%s elapsed_ms=%.1f metrics=%s",
+            request.conversationId,
+            result.get("model"),
+            elapsed_ms,
+            metrics,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Ollama archive output was truncated before completion",
         )
 
-    raw = result.get("content", "").strip()
+    raw = (result.get("content") or "").strip()
+    if not raw:
+        raise HTTPException(status_code=502, detail="Ollama returned an empty archive response")
     if raw.startswith("```"):
         raw = raw.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
     try:
         parsed = json.loads(raw)
     except json.JSONDecodeError as error:
+        logger.warning(
+            "archive invalid json conversation=%s elapsed_ms=%.1f raw_preview=%r",
+            request.conversationId,
+            elapsed_ms,
+            raw[:300],
+        )
         raise HTTPException(status_code=502, detail="Ollama returned invalid archive JSON") from error
     chunks = parsed.get("chunks") if isinstance(parsed, dict) else None
     if not isinstance(chunks, list):
         raise HTTPException(status_code=502, detail="Archive output must contain a chunks array")
 
     validated = []
-    source_indices = {message.sourceIndex for message in request.messages}
     for chunk in chunks:
         if not isinstance(chunk, dict):
             raise HTTPException(status_code=502, detail="Archive output contains an invalid chunk")
@@ -395,7 +616,19 @@ def generate_conversation_archive(request: ArchiveRequest) -> dict:
         validated.append({**chunk, "status": status})
     if not validated:
         raise HTTPException(status_code=502, detail="Ollama returned no valid archive chunks")
-    return {"conversationId": request.conversationId, "chunks": validated}
+
+    logger.info(
+        "archive generated conversation=%s model=%s elapsed_ms=%.1f prompt_tokens=%s "
+        "generated_tokens=%s chunks=%d topics=%s",
+        request.conversationId,
+        result.get("model"),
+        elapsed_ms,
+        metrics.get("prompt_tokens"),
+        metrics.get("generated_tokens"),
+        len(validated),
+        [item["topic"] for item in validated],
+    )
+    return {"conversationId": request.conversationId, "chunks": validated, "metrics": metrics}
 
 
 @app.post("/api/memory/embed")

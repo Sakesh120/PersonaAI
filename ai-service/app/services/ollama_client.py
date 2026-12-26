@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -136,6 +137,64 @@ def _extract_metrics(data: dict, wall_seconds: float) -> dict:
     }
 
 
+_CONTEXT_OVERFLOW_PATTERNS = (
+    re.compile(r"exceeds\s+(?:the\s+)?available\s+context\s+(?:size|window|length)", re.IGNORECASE),
+    re.compile(r"exceeds?\s+(?:the\s+)?(?:maximum\s+)?context\s+(?:length|size|window)", re.IGNORECASE),
+    re.compile(r"maximum\s+context\s+(?:length|size|window)", re.IGNORECASE),
+    re.compile(r"context\s+(?:length|size|window)\s+(?:exceeded|overflow|too\s+small)", re.IGNORECASE),
+    re.compile(r"prompt\s+(?:is\s+)?too\s+(?:long|large)", re.IGNORECASE),
+    re.compile(r"input\s+(?:length|is\s+too\s+long)\s+exceeds", re.IGNORECASE),
+    re.compile(r"input\s+exceeds\s+(?:the\s+)?context", re.IGNORECASE),
+    re.compile(r"too\s+many\s+tokens", re.IGNORECASE),
+    re.compile(r"n_ctx.*(?:exceed|too\s+small|smaller)", re.IGNORECASE),
+)
+_REQUEST_TOKENS_RE = re.compile(
+    r"request\s*\(\s*(\d+)\s*tokens?\s*\)\s*exceeds\s*(?:the\s*)?available\s*context\s*(?:size|window|length)\s*\(\s*(\d+)\s*tokens?\s*\)",
+    re.IGNORECASE,
+)
+
+
+def parse_context_overflow_details(detail: str) -> tuple[int | None, int | None]:
+    match = _REQUEST_TOKENS_RE.search(detail or "")
+    if not match:
+        return None, None
+    return int(match.group(1)), int(match.group(2))
+
+
+def is_context_overflow_error(detail: str, status_code: int | None = None) -> bool:
+    if not detail:
+        return False
+    if isinstance(status_code, int) and status_code not in {400, 413, 422, 500}:
+        return False
+    normalized = detail
+    try:
+        parsed = json.loads(detail)
+        if isinstance(parsed, dict) and isinstance(parsed.get("error"), str):
+            normalized = parsed["error"]
+    except (json.JSONDecodeError, TypeError):
+        pass
+    return any(pattern.search(normalized) for pattern in _CONTEXT_OVERFLOW_PATTERNS)
+
+
+def _raise_if_context_overflow(detail: str, status_code: int | None, cause: Exception | None = None) -> None:
+    if is_context_overflow_error(detail, status_code):
+        prompt_tokens, context_limit = parse_context_overflow_details(detail)
+        message = (
+            f"Ollama rejected prompt exceeding context window "
+            f"(prompt_tokens={prompt_tokens}, context_limit={context_limit})."
+            if prompt_tokens is not None and context_limit is not None
+            else "Ollama rejected a prompt exceeding its configured context window."
+        )
+        error = PromptTooLongError(
+            message,
+            prompt_tokens=prompt_tokens,
+            context_limit=context_limit,
+        )
+        if cause is not None:
+            raise error from cause
+        raise error
+
+
 def count_prompt_tokens(
     messages: list[dict],
     *,
@@ -166,14 +225,8 @@ def count_prompt_tokens(
     try:
         response.raise_for_status()
     except requests.HTTPError as error:
-        detail = response.text.lower()
-        if any(
-            phrase in detail
-            for phrase in ("context length", "prompt is too long", "input length exceeds")
-        ):
-            raise PromptTooLongError(
-                "Ollama could not count a prompt exceeding its configured context window."
-            ) from error
+        status_code = getattr(response, "status_code", None)
+        _raise_if_context_overflow(response.text, status_code, error)
         raise
 
     data = response.json()
@@ -232,6 +285,9 @@ def chat_ollama(
     model: str | None = None,
     num_ctx: int | None = None,
     keep_alive: str | None = None,
+    response_format: str | dict | None = None,
+    truncate: bool | None = None,
+    timeout: float | None = None,
 ) -> dict:
     """Send a full messages[] list to Ollama /api/chat.
 
@@ -245,7 +301,7 @@ def chat_ollama(
         temperature=cfg.temperature if options is None else None,
         num_predict=cfg.num_predict if options is None else None,
     )
-    payload = {
+    payload: dict[str, Any] = {
         "model": resolved_model,
         "messages": messages,
         "think": think,          # top-level field, not inside options
@@ -253,10 +309,19 @@ def chat_ollama(
         "keep_alive": keep_alive or cfg.keep_alive or KEEP_ALIVE,
         "options": resolved_options,
     }
+    if response_format is not None:
+        payload["format"] = response_format
+    if truncate is not None:
+        payload["truncate"] = truncate
 
     start = time.perf_counter()
-    response = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=settings.timeout)
-    response.raise_for_status()
+    response = requests.post(OLLAMA_CHAT_URL, json=payload, timeout=timeout or settings.timeout)
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as error:
+        status_code = getattr(response, "status_code", None)
+        _raise_if_context_overflow(response.text, status_code, error)
+        raise
     wall = time.perf_counter() - start
 
     data = response.json()
@@ -267,6 +332,7 @@ def chat_ollama(
         "content": data["message"]["content"],
         "metrics": metrics,
         "model": resolved_model,
+        "done_reason": data.get("done_reason"),
     }
 
 
@@ -305,6 +371,7 @@ async def stream_ollama(
     model: str | None = None,
     num_ctx: int | None = None,
     keep_alive: str | None = None,
+    truncate: bool | None = None,
 ) -> AsyncIterator[str]:
     cfg = runtime_config.snapshot()
     resolved_model = model or cfg.model
@@ -314,7 +381,7 @@ async def stream_ollama(
         temperature=cfg.temperature if options is None else None,
         num_predict=cfg.num_predict if options is None else None,
     )
-    payload = {
+    payload: dict[str, Any] = {
         "model": resolved_model,
         "messages": messages,
         "think": think,
@@ -322,10 +389,18 @@ async def stream_ollama(
         "keep_alive": keep_alive or cfg.keep_alive or KEEP_ALIVE,
         "options": resolved_options,
     }
+    if truncate is not None:
+        payload["truncate"] = truncate
 
     async with httpx.AsyncClient(timeout=settings.timeout) as client:
         async with client.stream("POST", OLLAMA_CHAT_URL, json=payload) as response:
-            response.raise_for_status()
+            try:
+                response.raise_for_status()
+            except httpx.HTTPStatusError as error:
+                body_bytes = await response.aread()
+                body_text = body_bytes.decode("utf-8", errors="replace")
+                _raise_if_context_overflow(body_text, response.status_code, error)
+                raise
 
             saw_done = False
             async for line in response.aiter_lines():
@@ -334,7 +409,9 @@ async def stream_ollama(
 
                 data = json.loads(line)
                 if data.get("error"):
-                    raise RuntimeError(f"Ollama stream error: {data['error']}")
+                    error_text = str(data["error"])
+                    _raise_if_context_overflow(error_text, None)
+                    raise RuntimeError(f"Ollama stream error: {error_text}")
                 text = data.get("message", {}).get("content", "")
                 if text:
                     yield text

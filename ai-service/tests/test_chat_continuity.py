@@ -177,8 +177,8 @@ class ChatContinuityTests(unittest.TestCase):
         }
         with patch(
             "app.services.ollama_client.chat_ollama",
-            return_value={"content": json.dumps({"chunks": [chunk]})},
-        ):
+            return_value={"content": json.dumps({"chunks": [chunk]}), "done_reason": "stop", "metrics": {}},
+        ) as mock_chat:
             result = main.generate_conversation_archive(
                 main.ArchiveRequest(
                     conversationId="conv-archive",
@@ -194,6 +194,55 @@ class ChatContinuityTests(unittest.TestCase):
             )
         self.assertEqual(result["chunks"], [chunk])
         self.assertEqual(result["conversationId"], "conv-archive")
+        sent_schema = mock_chat.call_args.kwargs["response_format"]
+        self.assertEqual(
+            sent_schema["properties"]["chunks"]["items"]["properties"]["sourceStartIndex"]["enum"],
+            [10, 11],
+        )
+        self.assertIs(mock_chat.call_args.kwargs["think"], False)
+        self.assertIs(mock_chat.call_args.kwargs["truncate"], False)
+
+    def test_archive_generation_rejects_truncated_and_invalid_json(self) -> None:
+        request = main.ArchiveRequest(
+            conversationId="conv-bad-archive",
+            messages=[
+                main.ArchiveMessage(role="user", content="Topic A", sourceIndex=0),
+                main.ArchiveMessage(role="assistant", content="Answer A", sourceIndex=1),
+            ],
+        )
+        with patch(
+            "app.services.ollama_client.chat_ollama",
+            return_value={"content": '{"chunks":[', "done_reason": "length", "metrics": {}},
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                main.generate_conversation_archive(request)
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("truncated", ctx.exception.detail.lower())
+
+        with patch(
+            "app.services.ollama_client.chat_ollama",
+            return_value={"content": "not json at all", "done_reason": "stop", "metrics": {}},
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                main.generate_conversation_archive(request)
+        self.assertEqual(ctx.exception.status_code, 502)
+        self.assertIn("invalid archive json", ctx.exception.detail.lower())
+
+    def test_archive_generation_maps_timeout_to_504(self) -> None:
+        request = main.ArchiveRequest(
+            conversationId="conv-timeout",
+            messages=[
+                main.ArchiveMessage(role="user", content="Topic A", sourceIndex=0),
+                main.ArchiveMessage(role="assistant", content="Answer A", sourceIndex=1),
+            ],
+        )
+        with patch(
+            "app.services.ollama_client.chat_ollama",
+            side_effect=main.requests.Timeout("timed out"),
+        ):
+            with self.assertRaises(HTTPException) as ctx:
+                main.generate_conversation_archive(request)
+        self.assertEqual(ctx.exception.status_code, 504)
 
     def test_embedding_route_returns_local_vectors(self) -> None:
         with patch.object(main, "embed_texts", return_value=[[0.25, 0.75]]):

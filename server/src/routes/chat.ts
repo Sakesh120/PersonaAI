@@ -23,11 +23,20 @@ import {
   getDocumentEmbeddingCount,
   searchLocalDocuments,
 } from "../repositories/local-document.repository.js";
+import {
+  getArchiveJob,
+  listRetryableArchiveJobs,
+  recordArchiveJobFailure,
+  recordArchiveJobPending,
+  recordArchiveJobSucceeded,
+} from "../db/archive-jobs.repository.js";
 
 export const router = express.Router();
 const aiClient = new AIServiceClient(env.aiServiceUrl);
 const MAX_HISTORY_MESSAGES = 20;
 const ARCHIVE_UPDATE_INTERVAL = 8;
+const ARCHIVE_MAX_SOURCE_MESSAGES = 16;
+const inFlightArchives = new Set<string>();
 
 function buildModelHistory(chatId: string): Array<{ role: "user" | "assistant"; content: string }> {
   return getChatMessages(chatId)
@@ -62,22 +71,50 @@ async function retrievePromptContext(
   chatId: string,
   message: string,
 ): Promise<Record<string, string> | undefined> {
-  const startedAt = performance.now();
+  const totalStartedAt = performance.now();
   const query = buildRetrievalQuery(chatId, message);
+
+  const profileStartedAt = performance.now();
   const profile = retrieveRelevantProfile(query);
+  const profileMs = performance.now() - profileStartedAt;
+
+  const embedCheckStartedAt = performance.now();
+  const hasEmbeddings =
+    getMemoryCounts().embeddedIndexRecords > 0 || getDocumentEmbeddingCount() > 0;
+  const embedCheckMs = performance.now() - embedCheckStartedAt;
+
   let queryEmbedding: number[] | undefined;
-  if (getMemoryCounts().embeddedIndexRecords > 0 || getDocumentEmbeddingCount() > 0) {
+  let embeddingCalls = 0;
+  let embeddingMs = 0;
+  if (hasEmbeddings) {
+    const embedStartedAt = performance.now();
+    embeddingCalls = 1;
     try {
       [queryEmbedding] = await aiClient.embedTexts([query]);
     } catch (error) {
       console.warn("Local memory embedding unavailable; using keyword retrieval:", error);
+    } finally {
+      embeddingMs = performance.now() - embedStartedAt;
     }
   }
+
+  const archiveStartedAt = performance.now();
   const memories = retrieveConversationMemories(query, 5, queryEmbedding);
+  const archiveRetrievalMs = performance.now() - archiveStartedAt;
+
+  const documentStartedAt = performance.now();
   const documents = searchLocalDocuments(query, 3, queryEmbedding);
+  const documentRetrievalMs = performance.now() - documentStartedAt;
+
   console.info("chat memory retrieval", {
     conversationId: chatId,
-    elapsedMs: Math.round(performance.now() - startedAt),
+    elapsedMs: Math.round(performance.now() - totalStartedAt),
+    profileMs: Number(profileMs.toFixed(2)),
+    embedCheckMs: Number(embedCheckMs.toFixed(2)),
+    embeddingCalls,
+    embeddingMs: Number(embeddingMs.toFixed(2)),
+    archiveRetrievalMs: Number(archiveRetrievalMs.toFixed(2)),
+    documentRetrievalMs: Number(documentRetrievalMs.toFixed(2)),
     profileRecords: profile.length,
     archiveChunks: memories.length,
     documentChunks: documents.length,
@@ -116,54 +153,112 @@ async function retrievePromptContext(
   return Object.keys(context).length ? context : undefined;
 }
 
-async function updateConversationArchive(chatId: string): Promise<void> {
+export async function updateConversationArchive(
+  chatId: string,
+  options?: { force?: boolean; client?: AIServiceClient },
+): Promise<boolean> {
   const startedAt = performance.now();
   const messages = getChatMessages(chatId);
-  if (
-    messages.length < ARCHIVE_UPDATE_INTERVAL
-    || messages.length % ARCHIVE_UPDATE_INTERVAL !== 0
-  ) return;
+  const existingJob = getArchiveJob(chatId);
+  const isMilestone =
+    messages.length >= ARCHIVE_UPDATE_INTERVAL
+    && messages.length % ARCHIVE_UPDATE_INTERVAL === 0;
+  const hasDueRetry =
+    Boolean(existingJob)
+    && (existingJob!.status === "pending" || existingJob!.status === "failed")
+    && existingJob!.attempts < existingJob!.maxAttempts
+    && (!existingJob!.nextRetryAt || existingJob!.nextRetryAt <= new Date().toISOString());
 
-  const sourceOffset = Math.max(0, messages.length - 40);
+  if (!options?.force && !isMilestone && !hasDueRetry) {
+    return false;
+  }
+  if (
+    !options?.force
+    && existingJob?.status === "succeeded"
+    && existingJob.targetMessageCount === messages.length
+  ) {
+    return false;
+  }
+  if (messages.length < 2 || inFlightArchives.has(chatId)) {
+    return false;
+  }
+
+  inFlightArchives.add(chatId);
+  const targetMessageCount = messages.length;
+  recordArchiveJobPending(chatId, targetMessageCount);
+
+  const client = options?.client ?? aiClient;
+  const sourceOffset = Math.max(0, messages.length - ARCHIVE_MAX_SOURCE_MESSAGES);
   const sourceMessages = messages
     .map((item, index) => ({ item, sourceIndex: index }))
     .slice(sourceOffset)
     .filter(({ item }) => item.role === "user" || item.role === "ai");
-  const response = await aiClient.generateConversationArchive({
-    conversationId: chatId,
-    existingTopics: getConversationArchive(chatId).map((chunk) => chunk.topic),
-    messages: sourceMessages.map(({ item, sourceIndex }) => ({
+
+  if (sourceMessages.length < 2) {
+    inFlightArchives.delete(chatId);
+    recordArchiveJobFailure(chatId, targetMessageCount, "Insufficient user/assistant messages for archive");
+    return false;
+  }
+
+  try {
+    const response = await client.generateConversationArchive({
+      conversationId: chatId,
+      existingTopics: getConversationArchive(chatId).map((chunk) => chunk.topic),
+      messages: sourceMessages.map(({ item, sourceIndex }) => ({
         role: item.role === "ai" ? "assistant" as const : "user" as const,
         content: item.content,
         sourceIndex,
       })),
-  });
-  const chunks = response.chunks.map((chunk) => ({ ...chunk, embedding: null as number[] | null }));
-  try {
-    const embeddings = await aiClient.embedTexts(chunks.map((chunk) =>
-      `${chunk.topic} ${chunk.summary} ${chunk.importantFacts.join(" ")} ${chunk.decisions.join(" ")}`
-    ));
-    embeddings.forEach((embedding, index) => {
-      chunks[index].embedding = embedding;
     });
+    const chunks = response.chunks.map((chunk) => ({ ...chunk, embedding: null as number[] | null }));
+    try {
+      const embeddings = await client.embedTexts(chunks.map((chunk) =>
+        `${chunk.topic} ${chunk.summary} ${chunk.importantFacts.join(" ")} ${chunk.decisions.join(" ")}`
+      ));
+      embeddings.forEach((embedding, index) => {
+        chunks[index].embedding = embedding;
+      });
+    } catch (error) {
+      console.warn("Could not embed archive update; retaining keyword-searchable records:", error);
+    }
+    const saved = saveArchiveChunks(chatId, chunks, messages);
+    recordArchiveJobSucceeded(chatId, targetMessageCount);
+    console.info("conversation archive update", {
+      conversationId: chatId,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      chunksUpdated: saved.length,
+      totalArchiveChunks: getConversationArchive(chatId).length,
+      sourceMessages: sourceMessages.length,
+    });
+    return true;
   } catch (error) {
-    console.warn("Could not embed archive update; retaining keyword-searchable records:", error);
+    const failedJob = recordArchiveJobFailure(chatId, targetMessageCount, error);
+    console.error(`Could not update conversation archive for ${chatId}:`, {
+      status: failedJob.status,
+      attempts: failedJob.attempts,
+      maxAttempts: failedJob.maxAttempts,
+      nextRetryAt: failedJob.nextRetryAt,
+      error: failedJob.lastError,
+    });
+    return false;
+  } finally {
+    inFlightArchives.delete(chatId);
   }
-  const saved = saveArchiveChunks(chatId, chunks, messages);
-  console.info("conversation archive update", {
-    conversationId: chatId,
-    elapsedMs: Math.round(performance.now() - startedAt),
-    chunksUpdated: saved.length,
-    totalArchiveChunks: getConversationArchive(chatId).length,
-  });
+}
+
+export async function retryPendingArchiveJobs(client: AIServiceClient = aiClient): Promise<number> {
+  const jobs = listRetryableArchiveJobs();
+  let succeeded = 0;
+  for (const job of jobs) {
+    if (!getChat(job.conversationId)) continue;
+    const ok = await updateConversationArchive(job.conversationId, { client });
+    if (ok) succeeded += 1;
+  }
+  return succeeded;
 }
 
 async function attemptArchiveUpdate(chatId: string): Promise<void> {
-  try {
-    await updateConversationArchive(chatId);
-  } catch (error) {
-    console.error(`Could not update conversation archive for ${chatId}:`, error);
-  }
+  await updateConversationArchive(chatId);
 }
 
 // List chats so the client can show the user's conversations. -> working
