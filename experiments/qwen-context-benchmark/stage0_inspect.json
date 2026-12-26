@@ -1,0 +1,128 @@
+{
+  "stage": "inspect",
+  "timestamp": "2026-12-24T14:21:11.316469+00:00",
+  "script_sha256": "6cd4e1a3b0dff4864a7ebcf242188f30a6f0d689ea464646fc91f35c9d2e2b56",
+  "ollama_version": {
+    "version": "0.40.25"
+  },
+  "model_name": "qwen3.5:9b",
+  "model_digest": "6488c96fa5faab64bb65cbd30d4289e20e6130ef535a93ef9a49f42eda893ea7",
+  "ollama_show": "Model\n    architecture        qwen35             \n    parameters          9.7B               \n    context length      262144             \n    embedding length    4096               \n    quantization        Q4_K_M             \n    requires            0.17.1             \n    renderer            qwen3.5            \n    parser              qwen3.5            \n    template source     renderer_parser    \n\n  Capabilities\n    completion     \n    vision         \n    tools          \n    thinking       \n        levels     false, true    \n        default    true           \n\n  Parameters\n    temperature         1       \n    top_k               20      \n    top_p               0.95    \n    presence_penalty    1.5     \n\n  License\n    Apache License               \n    Version 2.0, January 2004    \n    ...",
+  "hardware": {
+    "os": {
+      "Caption": "Microsoft Windows 11 Pro",
+      "Version": "10.0.26200",
+      "BuildNumber": "26200",
+      "TotalVisibleMemorySize": 16466216,
+      "FreePhysicalMemory": 8023928,
+      "TotalVirtualMemorySize": 17645864,
+      "FreeVirtualMemory": 6154120
+    },
+    "cpu": {
+      "Name": "11th Gen Intel(R) Core(TM) i5-1135G7 @ 2.40GHz",
+      "NumberOfCores": 4,
+      "NumberOfLogicalProcessors": 8,
+      "MaxClockSpeed": 2419
+    }
+  },
+  "ollama_processes": [
+    {
+      "ProcessId": 16892,
+      "ParentProcessId": 9920,
+      "Name": "ollama app.exe",
+      "CommandLine": "\"C:\\Users\\WIN11\\AppData\\Local\\Programs\\Ollama\\ollama app.exe\" "
+    },
+    {
+      "ProcessId": 16952,
+      "ParentProcessId": 16892,
+      "Name": "ollama.exe",
+      "CommandLine": "C:\\Users\\WIN11\\AppData\\Local\\Programs\\Ollama\\ollama.exe serve"
+    }
+  ],
+  "listening_ports": [
+    {
+      "LocalAddress": "127.0.0.1",
+      "LocalPort": 11434,
+      "OwningProcess": 16952
+    }
+  ],
+  "top_ram_processes": [
+    {
+      "Id": 19304,
+      "ProcessName": "Code",
+      "WS_MB": 457.9,
+      "Private_MB": 423.8
+    },
+    {
+      "Id": 6852,
+      "ProcessName": "Code",
+      "WS_MB": 451.7,
+      "Private_MB": 401.3
+    },
+    {
+      "Id": 8620,
+      "ProcessName": "Code",
+      "WS_MB": 381.4,
+      "Private_MB": 376.6
+    },
+    {
+      "Id": 19472,
+      "ProcessName": "Code",
+      "WS_MB": 319.7,
+      "Private_MB": 260.8
+    },
+    {
+      "Id": 20296,
+      "ProcessName": "Code",
+      "WS_MB": 294.7,
+      "Private_MB": 267
+    },
+    {
+      "Id": 4104,
+      "ProcessName": "agy",
+      "WS_MB": 276.6,
+      "Private_MB": 214.6
+    },
+    {
+      "Id": 15304,
+      "ProcessName": "Code",
+      "WS_MB": 207.1,
+      "Private_MB": 203.3
+    },
+    {
+      "Id": 14876,
+      "ProcessName": "Code",
+      "WS_MB": 206.4,
+      "Private_MB": 137.6
+    },
+    {
+      "Id": 12968,
+      "ProcessName": "Code",
+      "WS_MB": 189.6,
+      "Private_MB": 217.3
+    },
+    {
+      "Id": 19676,
+      "ProcessName": "Code",
+      "WS_MB": 174.1,
+      "Private_MB": 120.8
+    }
+  ],
+  "resource_snapshot": {
+    "timestamp": "2026-12-24T14:21:10.106387+00:00",
+    "system": {
+      "memory_load_pct": 51,
+      "total_phys_mb": 16080.29,
+      "used_phys_mb": 8221.68,
+      "free_phys_mb": 7858.61,
+      "total_commit_mb": 17232.29,
+      "used_commit_mb": 11163.07,
+      "free_commit_mb": 6069.21
+    },
+    "llama_server": [],
+    "ollama_ps": {
+      "models": []
+    }
+  },
+  "competing_issues": []
+}

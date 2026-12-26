@@ -78,10 +78,13 @@ class ChatContinuityTests(unittest.TestCase):
         )
 
     def test_build_messages_does_not_keep_process_local_history(self) -> None:
-        with patch.object(
-            main,
-            "chat_ollama",
-            return_value={"content": "Hi Ada!", "metrics": {}},
+        with (
+            patch.object(main, "count_prompt_tokens", return_value=10),
+            patch.object(
+                main,
+                "chat_ollama",
+                return_value={"content": "Hi Ada!", "metrics": {}},
+            ),
         ):
             main.chat(
                 main.ChatRequest(
@@ -141,10 +144,13 @@ class ChatContinuityTests(unittest.TestCase):
         self.assertEqual(messages[-1], {"role": "user", "content": "final"})
 
     def test_chat_rejects_empty_ollama_response(self) -> None:
-        with patch.object(
-            main,
-            "chat_ollama",
-            return_value={"content": "   ", "metrics": {}},
+        with (
+            patch.object(main, "count_prompt_tokens", return_value=10),
+            patch.object(
+                main,
+                "chat_ollama",
+                return_value={"content": "   ", "metrics": {}},
+            ),
         ):
             with self.assertRaises(HTTPException) as ctx:
                 main.chat(main.ChatRequest(conversationId="c", message="hi", messages=[]))

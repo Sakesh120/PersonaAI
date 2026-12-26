@@ -25,8 +25,91 @@ export class AIServiceClient {
     return response.json() as Promise<T>;
   }
 
-  async healthCheck(): Promise<{ ok: boolean; status?: string; service?: string; ollama?: { available: boolean; message?: string }; model?: string }> {
-    return this.request<{ ok: boolean; status?: string; service?: string; ollama?: { available: boolean; message?: string }; model?: string }>("/api/health");
+  async healthCheck(): Promise<{
+    ok: boolean;
+    status?: string;
+    service?: string;
+    ollama?: { available: boolean; message?: string; models?: string[] };
+    model?: string;
+    num_ctx?: number;
+    configured_model_installed?: boolean | null;
+    active_generations?: number;
+    resource_availability?: Record<string, unknown>;
+  }> {
+    return this.request("/api/health");
+  }
+
+  async getHardware(refresh = false): Promise<Record<string, unknown>> {
+    const query = refresh ? "?refresh=true" : "";
+    return this.request(`/api/hardware${query}`);
+  }
+
+  async getInstalledModels(): Promise<Record<string, unknown>> {
+    return this.request("/api/models/installed");
+  }
+
+  async getModelCatalog(): Promise<Record<string, unknown>> {
+    return this.request("/api/models/catalog");
+  }
+
+  async getModelRecommendations(options?: {
+    refreshHardware?: boolean;
+    includeCatalog?: boolean;
+    multitaskingProfile?: string;
+  }): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    if (options?.refreshHardware) params.set("refresh_hardware", "true");
+    if (options?.includeCatalog === false) params.set("include_catalog", "false");
+    if (options?.multitaskingProfile) params.set("multitasking_profile", options.multitaskingProfile);
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return this.request(`/api/models/recommendations${suffix}`);
+  }
+
+  async getRuntimeFit(options?: {
+    model?: string;
+    numCtx?: number;
+  }): Promise<Record<string, unknown>> {
+    const params = new URLSearchParams();
+    if (options?.model) params.set("model", options.model);
+    if (options?.numCtx !== undefined) params.set("num_ctx", String(options.numCtx));
+    const suffix = params.toString() ? `?${params.toString()}` : "";
+    return this.request(`/api/models/runtime-fit${suffix}`);
+  }
+
+  async checkModelFit(payload: { model: string; num_ctx: number }): Promise<Record<string, unknown>> {
+    return this.request("/api/models/check-fit", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async getModelConfig(): Promise<Record<string, unknown>> {
+    return this.request("/api/models/config");
+  }
+
+  async updateModelConfig(payload: {
+    model?: string;
+    num_ctx?: number;
+    context_profile?: string;
+    multitasking_profile?: string;
+    temperature?: number;
+    source?: string;
+  }): Promise<Record<string, unknown>> {
+    return this.request("/api/models/config", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async pullModelStream(model: string, signal?: AbortSignal): Promise<Response> {
+    return fetch(`${this.baseUrl}/api/models/pull`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ model }),
+      signal,
+    });
   }
 
   async chat(payload: ChatRequest): Promise<{ response: string; conversationId: string; route?: string; model?: string; sources?: unknown[] }> {

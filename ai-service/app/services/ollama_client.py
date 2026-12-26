@@ -2,39 +2,122 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import AsyncIterator
+from typing import Any
 
 import httpx
 import requests
 
 from app.config.settings import settings
+from app.services.context_manager import PromptTooLongError
+from app.services.runtime_config import runtime_config
 
 logger = logging.getLogger("personaai.ollama")
 
 BASE_URL = settings.ollama_base_url.rstrip("/")
 OLLAMA_CHAT_URL = f"{BASE_URL}/api/chat"
 OLLAMA_GENERATE_URL = f"{BASE_URL}/api/generate"
+OLLAMA_TAGS_URL = f"{BASE_URL}/api/tags"
+OLLAMA_SHOW_URL = f"{BASE_URL}/api/show"
+OLLAMA_PS_URL = f"{BASE_URL}/api/ps"
+OLLAMA_PULL_URL = f"{BASE_URL}/api/pull"
 
 SYSTEM_PROMPT = "You are PersonaAI, a helpful local AI assistant. Answer clearly and concisely."
 
-# Fast-mode defaults. We'll move these into the MODES config in the next step.
+# Fast-mode defaults (kept for backwards compatibility with existing callers/tests).
 FAST_OPTIONS = {
     "temperature": settings.temperature,
     "num_predict": 1024,  # cap on generated tokens; raise it if replies get cut off
 }
 KEEP_ALIVE = "30m"  # keep the model loaded between messages
 
+# Lightweight cache for /api/show keyed by (model_name, digest/modified_at)
+_show_cache_lock = threading.Lock()
+_show_cache: dict[tuple[str, str], dict[str, Any]] = {}
+
 
 def check_ollama() -> dict:
     try:
-        response = requests.get(f"{BASE_URL}/api/tags", timeout=5)
+        response = requests.get(OLLAMA_TAGS_URL, timeout=5)
         response.raise_for_status()
         data = response.json()
         models = [model.get("name") for model in data.get("models", [])]
         return {"available": True, "models": models}
     except requests.RequestException as error:
         return {"available": False, "message": str(error)}
+
+
+def list_installed_models(*, timeout: float = 5.0) -> list[dict[str, Any]]:
+    """Return raw model entries from Ollama /api/tags (includes exact file size & details)."""
+    response = requests.get(OLLAMA_TAGS_URL, timeout=timeout)
+    response.raise_for_status()
+    data = response.json()
+    models = data.get("models")
+    return models if isinstance(models, list) else []
+
+
+def get_loaded_models(*, timeout: float = 5.0) -> list[dict[str, Any]]:
+    """Return currently loaded models from Ollama /api/ps (size, size_vram, context_length)."""
+    response = requests.get(OLLAMA_PS_URL, timeout=timeout)
+    response.raise_for_status()
+    data = response.json()
+    models = data.get("models")
+    return models if isinstance(models, list) else []
+
+
+def get_model_details(
+    model_name: str,
+    *,
+    cache_version: str = "",
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """Fetch /api/show metadata for a model, cached by (name, digest/modified_at)."""
+    cache_key = (model_name.strip().lower(), cache_version)
+    with _show_cache_lock:
+        cached = _show_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+    response = requests.post(
+        OLLAMA_SHOW_URL,
+        json={"model": model_name},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    data = response.json()
+    with _show_cache_lock:
+        _show_cache[cache_key] = data
+    return data
+
+
+def clear_model_details_cache() -> None:
+    with _show_cache_lock:
+        _show_cache.clear()
+
+
+def unload_model(model_name: str, *, timeout: float = 15.0) -> bool:
+    """Request Ollama to unload a model from memory (keep_alive=0)."""
+    response = requests.post(
+        OLLAMA_GENERATE_URL,
+        json={"model": model_name, "prompt": "", "stream": False, "keep_alive": 0},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    return True
+
+
+async def stream_pull_model(model_name: str, *, timeout: float = 3600.0) -> AsyncIterator[str]:
+    """Stream NDJSON progress lines from Ollama /api/pull for an explicitly requested model."""
+    payload = {"model": model_name, "stream": True}
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        async with client.stream("POST", OLLAMA_PULL_URL, json=payload) as response:
+            response.raise_for_status()
+            async for line in response.aiter_lines():
+                if not line:
+                    continue
+                yield line + "\n"
 
 
 def _extract_metrics(data: dict, wall_seconds: float) -> dict:
@@ -52,23 +135,98 @@ def _extract_metrics(data: dict, wall_seconds: float) -> dict:
     }
 
 
+def count_prompt_tokens(
+    messages: list[dict],
+    *,
+    model: str,
+    num_ctx: int,
+    think: bool = False,
+    keep_alive: str | None = None,
+) -> int:
+    """Count a chat prompt with the configured Ollama model and its own tokenizer."""
+    cfg = runtime_config.snapshot()
+    response = requests.post(
+        OLLAMA_CHAT_URL,
+        json={
+            "model": model,
+            "messages": messages,
+            "think": think,
+            "stream": False,
+            "truncate": False,
+            "keep_alive": keep_alive or cfg.keep_alive or KEEP_ALIVE,
+            "options": {
+                "temperature": 0,
+                "num_ctx": num_ctx,
+                "num_predict": 1,
+            },
+        },
+        timeout=settings.timeout,
+    )
+    try:
+        response.raise_for_status()
+    except requests.HTTPError as error:
+        detail = response.text.lower()
+        if any(
+            phrase in detail
+            for phrase in ("context length", "prompt is too long", "input length exceeds")
+        ):
+            raise PromptTooLongError(
+                "Ollama could not count a prompt exceeding its configured context window."
+            ) from error
+        raise
+
+    data = response.json()
+    prompt_tokens = data.get("prompt_eval_count")
+    if isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int) or prompt_tokens < 0:
+        raise ValueError("Ollama did not return a valid prompt_eval_count")
+    return prompt_tokens
+
+
+def _resolve_options(
+    options: dict | None,
+    *,
+    num_ctx: int | None,
+    temperature: float | None,
+    num_predict: int | None,
+) -> dict:
+    resolved = dict(options or FAST_OPTIONS)
+    if temperature is not None:
+        resolved["temperature"] = temperature
+    if num_predict is not None:
+        resolved["num_predict"] = num_predict
+    if num_ctx is not None:
+        resolved["num_ctx"] = num_ctx
+    return resolved
+
+
 def chat_ollama(
     messages: list[dict],
     *,
     think: bool = False,
     options: dict | None = None,
+    model: str | None = None,
+    num_ctx: int | None = None,
+    keep_alive: str | None = None,
 ) -> dict:
     """Send a full messages[] list to Ollama /api/chat.
 
     Returns {"content": str, "metrics": dict}.
     """
+    cfg = runtime_config.snapshot()
+    resolved_model = model or cfg.model
+    resolved_options = _resolve_options(
+        options,
+        num_ctx=num_ctx if num_ctx is not None else cfg.num_ctx,
+        temperature=cfg.temperature if options is None else None,
+        num_predict=cfg.num_predict if options is None else None,
+    )
     payload = {
-        "model": settings.ollama_model,
+        "model": resolved_model,
         "messages": messages,
         "think": think,          # top-level field, not inside options
         "stream": False,
-        "keep_alive": KEEP_ALIVE,
-        "options": options or FAST_OPTIONS,
+        "keep_alive": keep_alive or cfg.keep_alive or KEEP_ALIVE,
+        "options": resolved_options,
     }
 
     start = time.perf_counter()
@@ -78,22 +236,26 @@ def chat_ollama(
 
     data = response.json()
     metrics = _extract_metrics(data, wall)
-    logger.info("ollama think=%s metrics=%s", think, metrics)
+    logger.info("ollama model=%s num_ctx=%s think=%s metrics=%s", resolved_model, resolved_options.get("num_ctx"), think, metrics)
 
     return {
         "content": data["message"]["content"],
         "metrics": metrics,
+        "model": resolved_model,
     }
 
 
-def ask_ollama(message: str) -> str:
+def ask_ollama(message: str, *, model: str | None = None, num_ctx: int | None = None) -> str:
+    cfg = runtime_config.snapshot()
+    resolved_model = model or cfg.model
     payload = {
-        "model": settings.ollama_model,
+        "model": resolved_model,
         "prompt": message,
         "think": False,
         "stream": False,
         "options": {
-            "temperature": settings.temperature
+            "temperature": cfg.temperature,
+            "num_ctx": num_ctx if num_ctx is not None else cfg.num_ctx,
         },
     }
 
@@ -115,14 +277,25 @@ async def stream_ollama(
     *,
     think: bool = False,
     options: dict | None = None,
+    model: str | None = None,
+    num_ctx: int | None = None,
+    keep_alive: str | None = None,
 ) -> AsyncIterator[str]:
+    cfg = runtime_config.snapshot()
+    resolved_model = model or cfg.model
+    resolved_options = _resolve_options(
+        options,
+        num_ctx=num_ctx if num_ctx is not None else cfg.num_ctx,
+        temperature=cfg.temperature if options is None else None,
+        num_predict=cfg.num_predict if options is None else None,
+    )
     payload = {
-        "model": settings.ollama_model,
+        "model": resolved_model,
         "messages": messages,
         "think": think,
         "stream": True,
-        "keep_alive": KEEP_ALIVE,
-        "options": options or FAST_OPTIONS,
+        "keep_alive": keep_alive or cfg.keep_alive or KEEP_ALIVE,
+        "options": resolved_options,
     }
 
     async with httpx.AsyncClient(timeout=settings.timeout) as client:
@@ -143,7 +316,7 @@ async def stream_ollama(
 
                 if data.get("done"):
                     saw_done = True
-                    logger.info("ollama stream metrics=%s", _extract_metrics(data, 0))
+                    logger.info("ollama stream model=%s num_ctx=%s metrics=%s", resolved_model, resolved_options.get("num_ctx"), _extract_metrics(data, 0))
 
             if not saw_done:
                 raise RuntimeError("Ollama stream ended before completion")

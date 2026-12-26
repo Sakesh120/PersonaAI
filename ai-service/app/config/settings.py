@@ -27,6 +27,10 @@ class Settings:
         "qwen3.5:9b"
     )
 
+    ollama_num_ctx: int = int(
+        os.getenv("OLLAMA_NUM_CTX", "4096")
+    )
+
     # Generation
     temperature: float = float(
         os.getenv("OLLAMA_TEMPERATURE", "0.2")

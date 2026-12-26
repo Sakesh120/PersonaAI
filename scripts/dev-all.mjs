@@ -62,9 +62,7 @@ function modelIsPresent(data) {
 function isHealthyAiService(data) {
   return data?.service === "ai-service"
     && data?.ok === true
-    && data?.ollama?.available === true
-    && data?.model === model
-    && modelIsPresent(data.ollama);
+    && (data?.status === "healthy" || data?.status === "degraded");
 }
 
 async function checkOllama() {
@@ -73,20 +71,34 @@ async function checkOllama() {
   try {
     result = await getJson(`${ollamaUrl}/api/tags`, 3000);
   } catch {
-    throw new Error(
-      `Ollama is not reachable at ${ollamaUrl}. Start the Ollama application manually; dev:all will not start or manage Ollama.`,
+    log(
+      `WARNING: Ollama is not reachable at ${ollamaUrl}. Launching PersonaAI in degraded/setup mode; open Settings → Model Manager once Ollama is running.`,
     );
+    return { available: false, models: [] };
   }
 
   if (!result.response.ok || !Array.isArray(result.data?.models)) {
-    throw new Error(`Ollama responded at ${ollamaUrl}, but its model list could not be read.`);
+    log(`WARNING: Ollama responded at ${ollamaUrl}, but its model list could not be read. Continuing in degraded mode.`);
+    return { available: false, models: [] };
   }
+
+  const installedNames = result.data.models
+    .map((item) => (typeof item === "string" ? item : item?.name || item?.model))
+    .filter(Boolean);
+
+  if (installedNames.length === 0) {
+    log("WARNING: Ollama is running, but no models are installed yet. Open Settings → Model Manager to choose and download one.");
+    return { available: true, models: [] };
+  }
+
   if (!modelIsPresent(result.data)) {
-    throw new Error(
-      `Ollama is running, but model "${model}" is not installed. Install it with "ollama pull ${model}", then run dev:all again.`,
+    log(
+      `Ollama is running with ${installedNames.length} installed model(s): ${installedNames.join(", ")}. Default model "${model}" is not installed — PersonaAI will keep any saved selection and let you choose in Settings → Model Manager.`,
     );
+  } else {
+    log(`Ollama is ready; default model "${model}" is available (${installedNames.length} installed).`);
   }
-  log(`Ollama is ready; model "${model}" is available.`);
+  return { available: true, models: installedNames };
 }
 
 async function probeFastApi() {
@@ -306,7 +318,7 @@ async function main() {
   const existingAi = await probeFastApi();
   if (existingAi.kind === "service") {
     if (!existingAi.ready) {
-      throw new Error(`FastAPI is running but not ready for model "${model}".`);
+      throw new Error("FastAPI is running but not reporting a healthy or degraded ai-service status.");
     }
     log("Using the already-running FastAPI instance.");
   } else if (existingAi.kind === "occupied") {

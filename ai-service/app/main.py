@@ -1,27 +1,36 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 import requests
+from starlette.background import BackgroundTask
 
+from app.api.routes.models import router as models_router
 from app.config.settings import settings
+from app.services.hardware_service import hardware_service
 from app.services.ollama_client import (
     SYSTEM_PROMPT,
     ask_ollama,
     chat_ollama,
     check_ollama,
+    count_prompt_tokens,
     stream_ollama,
 )
+from app.services.context_manager import ContextBudgetError, ContextManager
+from app.services.runtime_config import GenerationConfig, runtime_config
 
 logging.basicConfig(level=logging.INFO)
 
 app = FastAPI(title="PersonaAI AI Service", version="0.1.0")
+app.include_router(models_router)
 
 # Persisted history is owned by the Node/SQLite layer and sent on each request.
 MAX_HISTORY_MESSAGES = 20
+context_manager = ContextManager()
 
 
 class Message(BaseModel):
@@ -107,15 +116,72 @@ def _build_messages(request: ChatRequest, conversation_id: str) -> tuple[list[di
     return history, messages
 
 
+def _prepare_messages(
+    request: ChatRequest,
+    conversation_id: str,
+    generation_config: GenerationConfig,
+) -> tuple[list[dict], list[dict]]:
+    history, messages = _build_messages(request, conversation_id)
+    try:
+        allocation = context_manager.allocate(
+            messages,
+            num_ctx=generation_config.num_ctx,
+            response_reserve=generation_config.num_predict,
+            token_counter=lambda candidate: count_prompt_tokens(
+                candidate,
+                model=generation_config.model,
+                num_ctx=generation_config.num_ctx,
+                think=request.think,
+                keep_alive=generation_config.keep_alive,
+            ),
+        )
+    except ContextBudgetError as error:
+        raise HTTPException(status_code=413, detail=str(error)) from error
+    except requests.RequestException as error:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not validate chat context with Ollama: {error}",
+        ) from error
+
+    logging.getLogger("personaai.api").info(
+        "context conversation=%s input_tokens=%d input_budget=%d usable_input_budget=%d "
+        "response_reserve=%d "
+        "safety_margin=%d history_dropped=%d context_lines_trimmed=%d "
+        "context_messages_removed=%d",
+        conversation_id,
+        allocation.input_tokens,
+        allocation.input_budget,
+        allocation.available_input_budget,
+        allocation.response_reserve,
+        allocation.safety_margin,
+        allocation.dropped_history_messages,
+        allocation.trimmed_optional_context_lines,
+        allocation.removed_optional_context_messages,
+    )
+    return history, allocation.messages
+
+
 @app.get("/api/health")
 async def health() -> dict:
     ollama = check_ollama()
+    cfg = runtime_config.get_config()
+    installed_names = ollama.get("models") if ollama.get("available") else []
+    configured_installed = (
+        any(str(name).lower() == cfg["model"].lower() for name in (installed_names or []))
+        if ollama.get("available")
+        else None
+    )
+    availability = hardware_service.get_availability()
     return {
         "ok": True,
-        "status": "healthy",
+        "status": "healthy" if ollama.get("available") else "degraded",
         "service": "ai-service",
         "ollama": ollama,
-        "model": settings.ollama_model,
+        "model": cfg["model"],
+        "num_ctx": cfg["num_ctx"],
+        "configured_model_installed": configured_installed,
+        "active_generations": cfg["active_generations"],
+        "resource_availability": availability.to_dict(),
     }
 
 
@@ -125,25 +191,36 @@ def chat(request: ChatRequest) -> ChatResponse:  # plain def: runs in a thread p
         raise HTTPException(status_code=400, detail="message is required")
 
     conversation_id = request.conversationId or "default"
-    _history, messages = _build_messages(request, conversation_id)
 
-    try:
-        result = chat_ollama(messages, think=request.think)
-    except requests.RequestException as error:
-        raise HTTPException(status_code=502, detail=f"Ollama request failed: {error}")
+    with runtime_config.acquire_generation() as gen_cfg:
+        _history, messages = _prepare_messages(request, conversation_id, gen_cfg)
+        try:
+            result = chat_ollama(
+                messages,
+                think=request.think,
+                model=gen_cfg.model,
+                num_ctx=gen_cfg.num_ctx,
+                keep_alive=gen_cfg.keep_alive,
+                options={
+                    "temperature": gen_cfg.temperature,
+                    "num_predict": gen_cfg.num_predict,
+                },
+            )
+        except requests.RequestException as error:
+            raise HTTPException(status_code=502, detail=f"Ollama request failed: {error}")
 
-    answer = result["content"]
-    if not answer or not answer.strip():
-        raise HTTPException(status_code=502, detail="Ollama returned an empty response")
+        answer = result["content"]
+        if not answer or not answer.strip():
+            raise HTTPException(status_code=502, detail="Ollama returned an empty response")
 
-    return ChatResponse(
-        response=answer,
-        conversationId=conversation_id,
-        route="GENERAL",
-        model=settings.ollama_model,
-        sources=[],
-        metrics=result.get("metrics"),
-    )
+        return ChatResponse(
+            response=answer,
+            conversationId=conversation_id,
+            route="GENERAL",
+            model=gen_cfg.model,
+            sources=[],
+            metrics=result.get("metrics"),
+        )
 
 
 @app.post("/api/chat/stream")
@@ -152,20 +229,62 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
         raise HTTPException(status_code=400, detail="message is required")
 
     conversation_id = request.conversationId or "default"
-    _history, messages = _build_messages(request, conversation_id)
+    generation = runtime_config.acquire_generation()
+    gen_cfg = generation.__enter__()
+    generation_released = False
+
+    def release_generation() -> None:
+        nonlocal generation_released
+        if not generation_released:
+            generation.__exit__(None, None, None)
+            generation_released = True
+
+    prepared = False
+    try:
+        _history, messages = await asyncio.to_thread(
+            _prepare_messages,
+            request,
+            conversation_id,
+            gen_cfg,
+        )
+        prepared = True
+    finally:
+        if not prepared:
+            release_generation()
 
     async def event_stream():
-        async for chunk in stream_ollama(messages, think=request.think):
-            yield chunk
+        try:
+            async for chunk in stream_ollama(
+                messages,
+                think=request.think,
+                model=gen_cfg.model,
+                num_ctx=gen_cfg.num_ctx,
+                keep_alive=gen_cfg.keep_alive,
+                options={
+                    "temperature": gen_cfg.temperature,
+                    "num_predict": gen_cfg.num_predict,
+                },
+            ):
+                yield chunk
+        finally:
+            release_generation()
 
-    return StreamingResponse(
-        event_stream(),
-        media_type="text/plain; charset=utf-8",
-        headers={
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    response_created = False
+    try:
+        response = StreamingResponse(
+            event_stream(),
+            media_type="text/plain; charset=utf-8",
+            headers={
+                "Cache-Control": "no-cache, no-transform",
+                "X-Accel-Buffering": "no",
+            },
+            background=BackgroundTask(release_generation),
+        )
+        response_created = True
+        return response
+    finally:
+        if not response_created:
+            release_generation()
 
 
 @app.get("/api/documents")

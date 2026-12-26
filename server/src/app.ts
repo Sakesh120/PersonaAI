@@ -3,7 +3,9 @@ import cors from "cors";
 import multer from "multer";
 import { env } from "./config/env.js";
 import { AIServiceClient } from "./services/ai-service.client.js";
-import {router as chatRoutes} from "./routes/chat.js"
+import { router as chatRoutes } from "./routes/chat.js";
+import { router as modelsRoutes } from "./routes/models.js";
+import { getPersistedModelSettings } from "./db/settings.repository.js";
 
 export const app = express();
 app.use(cors());
@@ -18,10 +20,12 @@ app.get("/", (req, res) => {
 
 
 app.use("/api/chats", chatRoutes);
+app.use("/api", modelsRoutes);
 
 
 
 app.get("/api/health", async (_req, res) => {
+  const persisted = getPersistedModelSettings();
   try {
     const health = await aiClient.healthCheck();
     res.json({
@@ -29,11 +33,20 @@ app.get("/api/health", async (_req, res) => {
       status: health.status ?? "healthy",
       service: health.service ?? "ai-service",
       ollama: health.ollama ?? { available: false },
-      model: health.model ?? env.model
+      model: health.model ?? persisted.model,
+      num_ctx: health.num_ctx ?? persisted.numCtx,
+      configured_model_installed: health.configured_model_installed ?? null,
+      active_generations: health.active_generations ?? 0,
+      persisted_selection: persisted,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "AI service unavailable";
-    res.status(503).json({ ok: false, error: "AI service unavailable", details: message });
+    res.status(503).json({
+      ok: false,
+      error: "AI service unavailable",
+      details: message,
+      persisted_selection: persisted,
+    });
   }
 });
 

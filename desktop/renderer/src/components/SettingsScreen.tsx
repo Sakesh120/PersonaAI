@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react"
+import ModelManagerPanel from "./ModelManagerPanel"
 import PersonaLogo from "./PersonaLogo"
 
 interface SettingsScreenProps {
@@ -267,7 +268,7 @@ function SettingsScreen({
         </header>
 
         {/* Settings Cards */}
-        <div className="mt-10 grid max-w-4xl gap-5">
+        <div className="mt-10 grid max-w-6xl gap-5">
 
           {/* Local Profile */}
           <div className="rounded-2xl border border-white/10 bg-[#11182B] p-6">
@@ -408,6 +409,9 @@ function SettingsScreen({
             </div>
 
           </div>
+
+          {/* Hardware-Aware Model Manager */}
+          <ModelManagerPanel />
 
           {/* Preferences */}
           <div className="rounded-2xl border border-white/10 bg-[#11182B] p-6">
