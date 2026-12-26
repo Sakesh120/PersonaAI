@@ -7,14 +7,14 @@ The goal is to explore how a local AI assistant can selectively decide when to u
 
 ## Architecture
 - Electron + React desktop shell
-- Node.js + Express API boundary
-- Python FastAPI AI service with the authoritative AI/RAG implementation
-- Optional Ollama-backed local model
+- Node.js + Express API with SQLite-backed conversations, user profile, archive/index, and text-document retrieval
+- Python FastAPI AI service for local generation, topic archive extraction, embeddings, and model-aware context allocation
+- Ollama-backed local chat and embedding models
 
 ## Technology stack
 - Frontend: Electron, React, TypeScript, Vite, Tailwind
 - Gateway: Node.js, Express, TypeScript
-- AI core: Python, FastAPI, Ollama, Qwen-ready configuration
+- AI core: Python, FastAPI, Ollama, model-aware context allocation
 - Research: modular RAG, memory, routing, evaluation modules
 
 ## Quick start

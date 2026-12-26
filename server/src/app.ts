@@ -6,13 +6,87 @@ import { AIServiceClient } from "./services/ai-service.client.js";
 import { router as chatRoutes } from "./routes/chat.js";
 import { router as modelsRoutes } from "./routes/models.js";
 import { getPersistedModelSettings } from "./db/settings.repository.js";
+import { getChat } from "./db/chat.repository.js";
+import {
+  getConversationArchive,
+  getMemoryCounts,
+  listUserProfile,
+  retrieveConversationMemories,
+  supersedeUserProfileEntry,
+  updateUserProfileEntry,
+} from "./services/memory/persistent-memory.service.js";
+import {
+  createLocalDocument,
+  deleteLocalDocument,
+  getDocumentCounts,
+  getDocumentEmbeddingCount,
+  getLocalDocument,
+  listLocalDocuments,
+  searchLocalDocuments,
+} from "./repositories/local-document.repository.js";
+import type { DocumentChunkInput } from "./repositories/local-document.repository.js";
 
 export const app = express();
 app.use(cors());
 app.use(express.json());
 
 const aiClient = new AIServiceClient(env.aiServiceUrl);
-const documents = new Map<string, { id: string; name: string; createdAt: string }>();
+
+function splitOversizedText(text: string, limit: number): string[] {
+  const sentences = text.split(/(?<=[.!?])\s+/);
+  const parts: string[] = [];
+  let current = "";
+  for (const sentence of sentences) {
+    if (sentence.length > limit) {
+      if (current) parts.push(current);
+      current = "";
+      let remainder = sentence;
+      while (remainder.length > limit) {
+        let boundary = remainder.lastIndexOf(" ", limit);
+        if (boundary < Math.floor(limit * 0.6)) boundary = limit;
+        parts.push(remainder.slice(0, boundary).trim());
+        remainder = remainder.slice(boundary).trim();
+      }
+      current = remainder;
+    } else if (current && current.length + sentence.length + 1 <= limit) {
+      current += ` ${sentence}`;
+    } else {
+      if (current) parts.push(current);
+      current = sentence;
+    }
+  }
+  if (current) parts.push(current);
+  return parts;
+}
+
+function chunkDocumentText(content: string, limit = 1600): string[] {
+  const paragraphs = content.split(/\r?\n\s*\r?\n/).map((part) => part.trim()).filter(Boolean);
+  const chunks: string[] = [];
+  for (const paragraph of paragraphs) {
+    if (paragraph.length > limit) {
+      chunks.push(...splitOversizedText(paragraph, limit));
+    } else {
+      chunks.push(paragraph);
+    }
+  }
+  return chunks;
+}
+
+async function embedDocumentChunks(chunks: string[]): Promise<DocumentChunkInput[]> {
+  const result: DocumentChunkInput[] = chunks.map((text) => ({ text, embedding: null }));
+  for (let offset = 0; offset < chunks.length; offset += 40) {
+    try {
+      const embeddings = await aiClient.embedTexts(chunks.slice(offset, offset + 40));
+      embeddings.forEach((embedding, index) => {
+        result[offset + index].embedding = embedding;
+      });
+    } catch (error) {
+      console.warn("Could not embed local document chunks; keyword retrieval remains available:", error);
+      break;
+    }
+  }
+  return result;
+}
 
 app.get("/", (req, res) => {
   res.send("Hii I am Root route");
@@ -53,19 +127,41 @@ app.get("/api/health", async (_req, res) => {
 
 app.post(
   "/api/documents/upload",
-  multer({ storage: multer.memoryStorage() }).single("file"),
+  multer({ storage: multer.memoryStorage(), limits: { fileSize: 5 * 1024 * 1024 } }).single("file"),
   async (req, res, next) => {
     try {
-      if (!req.file) {
+      const file = req.file;
+      if (!file) {
         return res.status(400).json({ error: "file is required" });
       }
+      const extension = file.originalname.toLowerCase().split(".").pop() || "";
+      const supportedExtensions = new Set([
+        "txt", "md", "markdown", "csv", "json", "xml", "yaml", "yml", "toml",
+        "ts", "tsx", "js", "jsx", "py", "sql", "css", "html", "log", "rst",
+      ]);
+      if (!file.mimetype.startsWith("text/")
+        && !["json", "xml", "yaml", "x-yaml", "javascript"].some((type) =>
+          file.mimetype.includes(type))
+        && !supportedExtensions.has(extension)) {
+        return res.status(415).json({ error: "Only UTF-8 text-based documents are supported" });
+      }
 
-      const result = await aiClient.uploadDocument({
-        name: req.file.originalname,
-        buffer: req.file.buffer
-      });
-
-      documents.set(result.id, result);
+      let content: string;
+      try {
+        content = new TextDecoder("utf-8", { fatal: true }).decode(file.buffer);
+      } catch {
+        return res.status(400).json({ error: "Document must contain valid UTF-8 text" });
+      }
+      const textChunks = chunkDocumentText(content);
+      if (!textChunks.length) {
+        return res.status(400).json({ error: "Document contains no searchable text" });
+      }
+      const chunks = await embedDocumentChunks(textChunks);
+      const result = createLocalDocument(
+        file.originalname,
+        file.mimetype || "text/plain",
+        chunks,
+      );
       res.status(201).json(result);
     } catch (error) {
       next(error);
@@ -73,69 +169,141 @@ app.post(
   }
 );
 
-app.get("/api/documents", async (_req, res, next) => {
-  try {
-    const items = await aiClient.listDocuments();
-    items.forEach((item) => documents.set(item.id, item));
-    res.json(items);
-  } catch (error) {
-    next(error);
-  }
+app.get("/api/documents", (_req, res) => {
+  res.json(listLocalDocuments());
 });
 
-app.get("/api/documents/:id", async (req, res, next) => {
-  try {
-    const item = (await aiClient.listDocuments()).find((document) => document.id === req.params.id);
-    if (!item) {
-      return res.status(404).json({ error: "document not found" });
-    }
-    res.json(item);
-  } catch (error) {
-    next(error);
-  }
+app.get("/api/documents/:id", (req, res) => {
+  const document = getLocalDocument(req.params.id);
+  if (!document) return res.status(404).json({ error: "document not found" });
+  res.json(document);
 });
 
-app.delete("/api/documents/:id", async (req, res, next) => {
-  try {
-    const items = await aiClient.listDocuments();
-    const match = items.find((document) => document.id === req.params.id);
-    if (!match) {
-      return res.status(404).json({ error: "document not found" });
-    }
-    documents.delete(req.params.id);
-    res.status(204).end();
-  } catch (error) {
-    next(error);
+app.delete("/api/documents/:id", (req, res) => {
+  if (!deleteLocalDocument(req.params.id)) {
+    return res.status(404).json({ error: "document not found" });
   }
+  res.status(204).end();
 });
 
 app.post("/api/documents/search", async (req, res, next) => {
   try {
     const { query = "", limit = 5 } = req.body || {};
-    const results = await aiClient.searchDocuments(String(query), Number(limit));
+    if (typeof query !== "string" || !query.trim()) {
+      return res.status(400).json({ error: "query is required" });
+    }
+    const resultLimit = Number(limit);
+    if (!Number.isInteger(resultLimit) || resultLimit < 1 || resultLimit > 20) {
+      return res.status(400).json({ error: "limit must be an integer between 1 and 20" });
+    }
+    let queryEmbedding: number[] | undefined;
+    if (getDocumentEmbeddingCount() > 0) {
+      try {
+        [queryEmbedding] = await aiClient.embedTexts([query]);
+      } catch (error) {
+        console.warn("Local document embedding unavailable; using keyword retrieval:", error);
+      }
+    }
+    const results = searchLocalDocuments(query, resultLimit, queryEmbedding);
     res.json(results);
   } catch (error) {
     next(error);
   }
 });
 
-app.get("/api/conversations/:id", async (req, res, next) => {
+app.get("/api/profile", (_req, res) => {
+  res.json({ entries: listUserProfile() });
+});
+
+app.post("/api/profile", (req, res) => {
+  const { category, key, value, confidence, evidence } = req.body || {};
+  if (
+    typeof category !== "string" || typeof key !== "string" || typeof value !== "string"
+    || (confidence !== undefined && typeof confidence !== "number")
+    || (evidence !== undefined && typeof evidence !== "string")
+  ) {
+    return res.status(400).json({ error: "category, key, and value are required" });
+  }
   try {
-    const memory = await aiClient.getConversation(req.params.id);
-    res.json(memory);
+    res.status(201).json(updateUserProfileEntry({ category, key, value, confidence, evidence }));
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : "Invalid profile entry" });
+  }
+});
+
+app.patch("/api/profile/:id", (req, res) => {
+  const current = listUserProfile().find((item) => item.id === req.params.id);
+  if (!current) return res.status(404).json({ error: "profile entry not found" });
+  const { value, evidence } = req.body || {};
+  if (typeof value !== "string" || !value.trim() || (evidence !== undefined && typeof evidence !== "string")) {
+    return res.status(400).json({ error: "value is required" });
+  }
+  try {
+    res.json(updateUserProfileEntry({
+      category: current.category,
+      key: current.key,
+      value,
+      confidence: 1,
+      evidence: typeof evidence === "string" ? evidence : "User correction",
+    }));
+  } catch (error) {
+    res.status(400).json({ error: error instanceof Error ? error.message : "Invalid profile entry" });
+  }
+});
+
+app.delete("/api/profile/:id", (req, res) => {
+  if (!supersedeUserProfileEntry(req.params.id)) {
+    return res.status(404).json({ error: "profile entry not found" });
+  }
+  res.status(204).end();
+});
+
+app.get("/api/conversations/:id", (req, res) => {
+  if (!getChat(req.params.id)) return res.status(404).json({ error: "chat not found" });
+  res.json({ conversationId: req.params.id, entries: getConversationArchive(req.params.id) });
+});
+
+app.post("/api/memory/search", async (req, res, next) => {
+  const { query, conversationId, topic } = req.body || {};
+  if ((typeof query !== "string" || !query.trim()) && typeof conversationId !== "string") {
+    return res.status(400).json({ error: "query or conversationId is required" });
+  }
+  if (topic !== undefined && typeof topic !== "string") {
+    return res.status(400).json({ error: "topic must be a string" });
+  }
+  try {
+    if (typeof query !== "string" || !query.trim()) {
+      return res.json({ conversationId, entries: getConversationArchive(conversationId) });
+    }
+    let queryEmbedding: number[] | undefined;
+    if (getMemoryCounts().embeddedIndexRecords > 0) {
+      try {
+        [queryEmbedding] = await aiClient.embedTexts([query]);
+      } catch (error) {
+        console.warn("Local memory embedding unavailable; using keyword retrieval:", error);
+      }
+    }
+    const startedAt = performance.now();
+    const entries = retrieveConversationMemories(query, 5, queryEmbedding, {
+      conversationId: typeof conversationId === "string" ? conversationId : undefined,
+      topic,
+    });
+    console.info("memory retrieval", {
+      elapsedMs: Math.round(performance.now() - startedAt),
+      resultCount: entries.length,
+      semanticQuery: Boolean(queryEmbedding),
+    });
+    res.json({
+      conversationId: typeof conversationId === "string" ? conversationId : null,
+      entries,
+    });
   } catch (error) {
     next(error);
   }
 });
 
-app.post("/api/memory/search", async (req, res, next) => {
-  try {
-    const { conversationId = "default" } = req.body || {};
-    const memory = await aiClient.searchMemory(String(conversationId));
-    res.json(memory);
-  } catch (error) {
-    next(error);
-  }
+app.get("/api/memory/stats", (_req, res) => {
+  res.json({ ...getMemoryCounts(), ...getDocumentCounts() });
 });
 
 app.post("/api/tools/execute", async (req, res, next) => {
@@ -153,6 +321,12 @@ app.post("/api/tools/execute", async (req, res, next) => {
 });
 
 app.use((err: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  if (err instanceof multer.MulterError) {
+    const tooLarge = err.code === "LIMIT_FILE_SIZE";
+    return res.status(tooLarge ? 413 : 400).json({
+      error: tooLarge ? "document exceeds the 5 MiB upload limit" : err.message,
+    });
+  }
   res.status(500).json({
     error: err.message || "Internal error",
     hint: "Ensure the Python AI service is running with `npm run ai` or the `AI_SERVICE_URL` is correct."

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import ModelManagerPanel from "./ModelManagerPanel"
 import PersonaLogo from "./PersonaLogo"
+import UserProfileManager from "./UserProfileManager"
 
 interface SettingsScreenProps {
   onBackToDashboard: () => void
@@ -412,6 +413,8 @@ function SettingsScreen({
 
           {/* Hardware-Aware Model Manager */}
           <ModelManagerPanel />
+
+          <UserProfileManager />
 
           {/* Preferences */}
           <div className="rounded-2xl border border-white/10 bg-[#11182B] p-6">

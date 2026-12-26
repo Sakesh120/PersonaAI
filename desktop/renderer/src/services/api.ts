@@ -36,6 +36,42 @@ export interface DocumentSummary {
   createdAt: string
 }
 
+export interface UserProfileEntry {
+  id: string
+  category: string
+  key: string
+  value: string
+  confidence: number
+  evidence: string
+  sourceMessageId: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export function getUserProfile() {
+  return request<{ entries: UserProfileEntry[] }>("/api/profile")
+}
+
+export function addUserProfileEntry(entry: { category: string; key: string; value: string }) {
+  return request<UserProfileEntry>("/api/profile", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(entry),
+  })
+}
+
+export function updateUserProfileEntry(id: string, value: string) {
+  return request<UserProfileEntry>(`/api/profile/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ value }),
+  })
+}
+
+export function deleteUserProfileEntry(id: string) {
+  return request<void>(`/api/profile/${encodeURIComponent(id)}`, { method: "DELETE" })
+}
+
 export function createChat(id: string, title: string) {
   return request<ChatSummary>("/api/chats", {
     method: "POST",

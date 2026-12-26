@@ -3,6 +3,10 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -25,6 +29,11 @@ class Settings:
     ollama_model: str = os.getenv(
         "OLLAMA_MODEL",
         "qwen3.5:9b"
+    )
+
+    ollama_embedding_model: str = os.getenv(
+        "OLLAMA_EMBEDDING_MODEL",
+        "nomic-embed-text"
     )
 
     ollama_num_ctx: int = int(

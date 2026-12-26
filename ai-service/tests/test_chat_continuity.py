@@ -143,6 +143,63 @@ class ChatContinuityTests(unittest.TestCase):
         self.assertEqual(history[0]["content"], "m-10")
         self.assertEqual(messages[-1], {"role": "user", "content": "final"})
 
+    def test_build_messages_keeps_memory_sources_separate(self) -> None:
+        _, messages = main._build_messages(
+            main.ChatRequest(
+                conversationId="conv-context",
+                message="What should I use?",
+                context={
+                    "user_profile": "Prefers concise explanations.",
+                    "conversation_memory": "Previously selected SQLite.",
+                    "document_rag": "Local storage requirements.",
+                },
+                messages=[],
+            ),
+            "conv-context",
+        )
+        self.assertEqual(
+            [message["content"].split(":", 1)[0] for message in messages[1:4]],
+            ["User Profile", "Conversation Memory", "Document Rag"],
+        )
+
+    def test_archive_generation_validates_and_returns_topic_chunks(self) -> None:
+        chunk = {
+            "topic": "SQLite persistence",
+            "summary": "The project selected SQLite for local persistence.",
+            "importantFacts": ["The database is local."],
+            "decisions": ["Use SQLite."],
+            "reasoning": ["Avoid a separate cloud database."],
+            "constraints": ["Keep user data on-device."],
+            "unresolvedQuestions": [],
+            "sourceStartIndex": 10,
+            "sourceEndIndex": 11,
+            "status": "current",
+        }
+        with patch(
+            "app.services.ollama_client.chat_ollama",
+            return_value={"content": json.dumps({"chunks": [chunk]})},
+        ):
+            result = main.generate_conversation_archive(
+                main.ArchiveRequest(
+                    conversationId="conv-archive",
+                    messages=[
+                        main.ArchiveMessage(
+                            role="user", content="We need local persistence.", sourceIndex=10
+                        ),
+                        main.ArchiveMessage(
+                            role="assistant", content="Use SQLite.", sourceIndex=11
+                        ),
+                    ],
+                )
+            )
+        self.assertEqual(result["chunks"], [chunk])
+        self.assertEqual(result["conversationId"], "conv-archive")
+
+    def test_embedding_route_returns_local_vectors(self) -> None:
+        with patch.object(main, "embed_texts", return_value=[[0.25, 0.75]]):
+            result = main.create_embeddings(main.EmbeddingRequest(texts=["memory topic"]))
+        self.assertEqual(result, {"embeddings": [[0.25, 0.75]]})
+
     def test_chat_rejects_empty_ollama_response(self) -> None:
         with (
             patch.object(main, "count_prompt_tokens", return_value=10),

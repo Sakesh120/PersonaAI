@@ -57,6 +57,30 @@ class ContextManagerTests(unittest.TestCase):
         self.assertGreater(allocation.trimmed_optional_context_lines, 0)
         self.assertEqual(allocation.messages[-1], messages[-1])
 
+    def test_budgets_profile_archive_and_documents_as_separate_sources(self) -> None:
+        messages = [
+            {"role": "system", "content": "Rules"},
+            {"role": "system", "content": "Profile: concise"},
+            {"role": "system", "content": "Archive: Vue framework choice"},
+            {"role": "system", "content": "Document: " + "reference " * 8},
+            {"role": "user", "content": "previous query"},
+            {"role": "assistant", "content": "previous answer"},
+            {"role": "user", "content": "follow-up"},
+        ]
+
+        allocation = self.manager.allocate(
+            messages,
+            num_ctx=30,
+            response_reserve=4,
+            token_counter=count_test_tokens,
+        )
+
+        self.assertIn(messages[1], allocation.messages)
+        self.assertIn(messages[2], allocation.messages)
+        self.assertNotIn(messages[3], allocation.messages)
+        self.assertEqual(allocation.messages[-1], messages[-1])
+        self.assertEqual(allocation.dropped_history_messages, 0)
+
     def test_drops_old_history_first_and_keeps_newest_messages(self) -> None:
         messages = [
             {"role": "system", "content": "Rules"},

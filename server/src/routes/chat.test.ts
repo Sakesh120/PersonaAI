@@ -7,9 +7,11 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 interface RecordedRequest {
   path: string;
   body: {
-    message: string;
+    message?: string;
     conversationId?: string;
-    messages?: Array<{ role: string; content: string }>;
+    context?: Record<string, string>;
+    texts?: string[];
+    messages?: Array<{ role: string; content: string; sourceIndex?: number }>;
   };
 }
 
@@ -56,6 +58,35 @@ describe("chat continuity API", () => {
         res.statusCode = 502;
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({ detail: "mock ollama failure" }));
+        return;
+      }
+
+      if (req.url === "/api/memory/archive") {
+        const messages = body.messages || [];
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          conversationId: body.conversationId,
+          chunks: [{
+            topic: "Sample discussion",
+            summary: "The conversation covered a durable sample topic.",
+            importantFacts: ["The sample archive is persisted."],
+            decisions: ["Keep the generated archive."],
+            reasoning: ["It supports later selective retrieval."],
+            constraints: [],
+            unresolvedQuestions: [],
+            sourceStartIndex: messages[0]?.sourceIndex ?? 0,
+            sourceEndIndex: messages[messages.length - 1]?.sourceIndex ?? 0,
+            status: "current",
+          }],
+        }));
+        return;
+      }
+
+      if (req.url === "/api/memory/embed") {
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({
+          embeddings: (body.texts || []).map(() => [1, 0]),
+        }));
         return;
       }
 
@@ -192,6 +223,96 @@ describe("chat continuity API", () => {
     const chatRes = await fetch(`${apiUrl}/api/chats/conv-1`);
     const chat = (await chatRes.json()) as { title: string };
     expect(chat.title).toBe("My favorite color is teal.");
+  });
+
+  it("retrieves profile, conversation archive, and document knowledge independently for chat", async () => {
+    const now = new Date().toISOString();
+    database.prepare(
+      "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)"
+    ).run("conv-sources", "Memory sources", now, now);
+    const insertMessage = database.prepare(
+      "INSERT INTO messages (id, content, role, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)"
+    );
+    insertMessage.run("source-user", "I want to understand the React ecosystem.", "user", "conv-sources", now);
+    insertMessage.run("source-ai", "The React ecosystem includes libraries and tooling.", "ai", "conv-sources", now);
+    database.prepare(`
+      INSERT INTO user_profile (
+        id, category, profile_key, value, confidence, evidence, source_message_id,
+        created_at, updated_at, superseded_at
+      ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
+    `).run("profile-react", "communication", "communication",
+      "Prefers concise explanations of React topics.", 1, "Explicit preference", now, now);
+    database.prepare(`
+      INSERT INTO conversation_archive (
+        id, conversation_id, topic, topic_key, summary, important_facts, decisions,
+        reasoning, constraints, unresolved_questions, source_start_message_id,
+        source_end_message_id, source_start_index, source_end_index, revision,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run("archive-react", "conv-sources", "React ecosystem", "react ecosystem",
+      "The earlier discussion covered React libraries and ecosystem tradeoffs.",
+      JSON.stringify(["React has a broad library ecosystem."]), JSON.stringify([]),
+      JSON.stringify([]), JSON.stringify([]), JSON.stringify([]),
+      "source-user", "source-ai", 0, 1, 1, now, now);
+    database.prepare(`
+      INSERT INTO memory_index (
+        id, archive_chunk_id, conversation_id, topic, topic_key, description, keywords,
+        status, embedding_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `).run("index-react", "archive-react", "conv-sources", "React ecosystem",
+      "react ecosystem", "React framework libraries", JSON.stringify(["react", "ecosystem", "library"]),
+      "current", now, now);
+    database.prepare(`
+      INSERT INTO documents (id, name, mime_type, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run("doc-react", "react-guide.txt", "text/plain", now, now);
+    database.prepare(`
+      INSERT INTO document_chunks (id, document_id, chunk_index, text, embedding_json, created_at)
+      VALUES (?, ?, ?, ?, NULL, ?)
+    `).run("doc-chunk-react", "doc-react", 0,
+      "React ecosystem guide with component libraries and developer tools.", now);
+
+    const response = await fetch(`${apiUrl}/api/chats/conv-sources/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "How do you explain the React ecosystem?" }),
+    });
+    expect(response.status).toBe(200);
+    expect(recordedRequests[0].body.context?.user_profile).toContain("Prefers concise");
+    expect(recordedRequests[0].body.context?.conversation_memory).toContain("React libraries");
+    expect(recordedRequests[0].body.context?.document_rag).toContain("component libraries");
+  });
+
+  it("generates and indexes topic memory after an eight-message chat milestone", async () => {
+    await fetch(`${apiUrl}/api/chats`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "conv-archive", title: "Archive" }),
+    });
+
+    for (let turn = 0; turn < 4; turn += 1) {
+      const response = await fetch(`${apiUrl}/api/chats/conv-archive/messages`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ message: `Durable sample discussion ${turn}` }),
+      });
+      expect(response.status).toBe(200);
+    }
+
+    const archiveRequests = recordedRequests.filter((request) => request.path === "/api/memory/archive");
+    expect(archiveRequests).toHaveLength(1);
+    const response = await fetch(`${apiUrl}/api/conversations/conv-archive`);
+    const archive = await response.json() as { entries: Array<{ sourceStartIndex: number; sourceEndIndex: number }> };
+    expect(archive.entries).toHaveLength(1);
+    expect(archive.entries[0]).toMatchObject({ sourceStartIndex: 0, sourceEndIndex: 7 });
+
+    const searchResponse = await fetch(`${apiUrl}/api/memory/search`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "sample archive discussion" }),
+    });
+    const search = await searchResponse.json() as { entries: Array<{ topic: string }> };
+    expect(search.entries[0].topic).toBe("Sample discussion");
   });
 
   it("caps forwarded history to the 20 most recent persisted messages", async () => {

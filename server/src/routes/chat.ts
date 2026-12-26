@@ -11,10 +11,23 @@ import {
   listChats,
   updateChatTitle
 } from "../db/chat.repository.js";
+import {
+  getConversationArchive,
+  getMemoryCounts,
+  learnExplicitPreference,
+  retrieveConversationMemories,
+  retrieveRelevantProfile,
+  saveArchiveChunks,
+} from "../services/memory/persistent-memory.service.js";
+import {
+  getDocumentEmbeddingCount,
+  searchLocalDocuments,
+} from "../repositories/local-document.repository.js";
 
 export const router = express.Router();
 const aiClient = new AIServiceClient(env.aiServiceUrl);
 const MAX_HISTORY_MESSAGES = 20;
+const ARCHIVE_UPDATE_INTERVAL = 8;
 
 function buildModelHistory(chatId: string): Array<{ role: "user" | "assistant"; content: string }> {
   return getChatMessages(chatId)
@@ -35,6 +48,121 @@ function maybeSetInitialTitle(chatId: string, message: string, hadHistory: boole
   const chat = getChat(chatId);
   if (chat?.title === "New chat") {
     updateChatTitle(chatId, message.trim().slice(0, 80) || "New chat");
+  }
+}
+
+function buildRetrievalQuery(chatId: string, message: string): string {
+  const recentHistory = buildModelHistory(chatId);
+  if (recentHistory.at(-1)?.content === message) recentHistory.pop();
+  const recent = recentHistory.slice(-4);
+  return [...recent.map((item) => item.content), message].join("\n");
+}
+
+async function retrievePromptContext(
+  chatId: string,
+  message: string,
+): Promise<Record<string, string> | undefined> {
+  const startedAt = performance.now();
+  const query = buildRetrievalQuery(chatId, message);
+  const profile = retrieveRelevantProfile(query);
+  let queryEmbedding: number[] | undefined;
+  if (getMemoryCounts().embeddedIndexRecords > 0 || getDocumentEmbeddingCount() > 0) {
+    try {
+      [queryEmbedding] = await aiClient.embedTexts([query]);
+    } catch (error) {
+      console.warn("Local memory embedding unavailable; using keyword retrieval:", error);
+    }
+  }
+  const memories = retrieveConversationMemories(query, 5, queryEmbedding);
+  const documents = searchLocalDocuments(query, 3, queryEmbedding);
+  console.info("chat memory retrieval", {
+    conversationId: chatId,
+    elapsedMs: Math.round(performance.now() - startedAt),
+    profileRecords: profile.length,
+    archiveChunks: memories.length,
+    documentChunks: documents.length,
+    semanticQuery: Boolean(queryEmbedding),
+  });
+  const context: Record<string, string> = {};
+
+  if (profile.length) {
+    context.user_profile = `Relevant user profile:\n${profile
+      .map((item) => `- ${item.category}: ${item.value}`)
+      .join("\n")}`;
+  }
+  if (memories.length) {
+    context.conversation_memory = `Relevant historical conversation knowledge:\n${memories
+      .map((item) => {
+        const detail = [
+          `Topic: ${item.topic}`,
+          `Status: ${item.status}`,
+          item.summary,
+          ...item.importantFacts.map((fact) => `Fact: ${fact}`),
+          ...item.decisions.map((decision, index) =>
+            `Decision: ${decision}${item.reasoning[index] ? ` (Reason: ${item.reasoning[index]})` : ""}`
+          ),
+          ...item.constraints.map((constraint) => `Constraint: ${constraint}`),
+          `Provenance: conversation ${item.provenance.conversationId}, messages ${item.provenance.sourceStartIndex}-${item.provenance.sourceEndIndex}`,
+        ];
+        return `- ${detail.join("\n  ")}`;
+      })
+      .join("\n")}`;
+  }
+  if (documents.length) {
+    context.document_rag = `Relevant external document passages:\n${documents
+      .map((item) => `[Document: ${item.name}; chunk ${item.id}]\n${item.text}`)
+      .join("\n\n")}`;
+  }
+  return Object.keys(context).length ? context : undefined;
+}
+
+async function updateConversationArchive(chatId: string): Promise<void> {
+  const startedAt = performance.now();
+  const messages = getChatMessages(chatId);
+  if (
+    messages.length < ARCHIVE_UPDATE_INTERVAL
+    || messages.length % ARCHIVE_UPDATE_INTERVAL !== 0
+  ) return;
+
+  const sourceOffset = Math.max(0, messages.length - 40);
+  const sourceMessages = messages
+    .map((item, index) => ({ item, sourceIndex: index }))
+    .slice(sourceOffset)
+    .filter(({ item }) => item.role === "user" || item.role === "ai");
+  const response = await aiClient.generateConversationArchive({
+    conversationId: chatId,
+    existingTopics: getConversationArchive(chatId).map((chunk) => chunk.topic),
+    messages: sourceMessages.map(({ item, sourceIndex }) => ({
+        role: item.role === "ai" ? "assistant" as const : "user" as const,
+        content: item.content,
+        sourceIndex,
+      })),
+  });
+  const chunks = response.chunks.map((chunk) => ({ ...chunk, embedding: null as number[] | null }));
+  try {
+    const embeddings = await aiClient.embedTexts(chunks.map((chunk) =>
+      `${chunk.topic} ${chunk.summary} ${chunk.importantFacts.join(" ")} ${chunk.decisions.join(" ")}`
+    ));
+    embeddings.forEach((embedding, index) => {
+      chunks[index].embedding = embedding;
+    });
+  } catch (error) {
+    console.warn("Could not embed archive update; retaining keyword-searchable records:", error);
+  }
+  const saved = saveArchiveChunks(chatId, chunks, messages);
+  console.info("conversation archive update", {
+    conversationId: chatId,
+    elapsedMs: Math.round(performance.now() - startedAt),
+    chunksUpdated: saved.length,
+    totalArchiveChunks: getConversationArchive(chatId).length,
+  });
+}
+
+async function attemptArchiveUpdate(chatId: string): Promise<void> {
+  try {
+    await updateConversationArchive(chatId);
+  } catch (error) {
+    console.error(`Could not update conversation archive for ${chatId}:`, error);
   }
 }
 
@@ -123,11 +251,18 @@ router.post("/:chatId/messages", async (req, res, next) => {
     const history = buildModelHistory(chatId);
     maybeSetInitialTitle(chatId, message, history.length > 0);
     const userMessage = addMessage(chatId, message, "user");
-    const response = await aiClient.chat({ message, conversationId: chatId, messages: history });
+    learnExplicitPreference(message, userMessage.id);
+    const response = await aiClient.chat({
+      message,
+      conversationId: chatId,
+      messages: history,
+      context: await retrievePromptContext(chatId, message),
+    });
     if (!response.response || !response.response.trim()) {
       return res.status(502).json({ error: "AI service returned an empty response" });
     }
     const assistantMessage = addMessage(chatId, response.response, "ai");
+    await attemptArchiveUpdate(chatId);
     res.json({ ...response, userMessage, assistantMessage });
   } catch (error) {
     next(error);
@@ -154,9 +289,15 @@ router.post("/:chatId/messages/stream", async (req, res, next) => {
     // Load persisted prior history BEFORE saving the new user message so it is never duplicated.
     const history = buildModelHistory(chatId);
     maybeSetInitialTitle(chatId, message, history.length > 0);
-    addMessage(chatId, message, "user");
+    const userMessage = addMessage(chatId, message, "user");
+    learnExplicitPreference(message, userMessage.id);
     const upstream = await aiClient.streamChat(
-      { message, conversationId: chatId, messages: history },
+      {
+        message,
+        conversationId: chatId,
+        messages: history,
+        context: await retrievePromptContext(chatId, message),
+      },
       abortController.signal
     );
 
@@ -212,6 +353,7 @@ router.post("/:chatId/messages/stream", async (req, res, next) => {
 
     if (streamCompleted && assistantContent.trim().length > 0) {
       addMessage(chatId, assistantContent, "ai");
+      await attemptArchiveUpdate(chatId);
     }
     if (!res.writableEnded && !res.destroyed) {
       res.end();
@@ -227,4 +369,10 @@ router.post("/:chatId/messages/stream", async (req, res, next) => {
     }
     next(error);
   }
+});
+
+router.get("/conversations/:conversationId/archive", (req, res) => {
+  const conversation = getChat(req.params.conversationId);
+  if (!conversation) return res.status(404).json({ error: "chat not found" });
+  res.json({ conversationId: req.params.conversationId, entries: getConversationArchive(req.params.conversationId) });
 });

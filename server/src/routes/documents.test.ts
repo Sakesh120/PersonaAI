@@ -1,0 +1,107 @@
+import { mkdtempSync, rmSync } from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+
+let tempDir = "";
+let mockAiServer: http.Server;
+let apiServer: http.Server;
+let apiUrl = "";
+let database: typeof import("../db/database.js")["database"];
+
+async function listen(server: http.Server): Promise<string> {
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Could not bind test server");
+  return `http://127.0.0.1:${address.port}`;
+}
+
+async function close(server: http.Server | undefined): Promise<void> {
+  if (!server) return;
+  await new Promise<void>((resolve, reject) =>
+    server.close((error) => error ? reject(error) : resolve())
+  );
+}
+
+describe("local document retrieval", () => {
+  beforeAll(async () => {
+    tempDir = mkdtempSync(path.join(os.tmpdir(), "personaai-documents-test-"));
+    mockAiServer = http.createServer(async (req, res) => {
+      const bodyChunks: Buffer[] = [];
+      for await (const chunk of req) bodyChunks.push(Buffer.from(chunk));
+      const body = JSON.parse(Buffer.concat(bodyChunks).toString("utf8")) as { texts?: string[] };
+      res.setHeader("Content-Type", "application/json");
+      res.end(JSON.stringify({
+        embeddings: (body.texts ?? []).map((text) =>
+          /desert|water/i.test(text) ? [0, 1] : [1, 0]
+        ),
+      }));
+    });
+    const mockAiUrl = await listen(mockAiServer);
+    process.env.DATA_DIR = tempDir;
+    process.env.AI_SERVICE_URL = mockAiUrl;
+
+    const dbModule = await import("../db/database.js");
+    database = dbModule.database;
+    const { app } = await import("../app.js");
+    apiServer = http.createServer(app);
+    apiUrl = await listen(apiServer);
+  });
+
+  beforeEach(() => {
+    database.exec("DELETE FROM documents;");
+  });
+
+  afterAll(async () => {
+    await close(apiServer);
+    await close(mockAiServer);
+    database?.close();
+    if (tempDir) rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it("indexes text separately and retrieves it by keyword or local embedding", async () => {
+    const form = new FormData();
+    form.append(
+      "file",
+      new Blob([
+        "Alpine flora includes hardy plants adapted to cold mountain conditions.\n\n"
+          + "Desert ecosystems conserve water through specialized root systems.",
+      ], { type: "text/plain" }),
+      "field-notes.txt",
+    );
+    const upload = await fetch(`${apiUrl}/api/documents/upload`, { method: "POST", body: form });
+    expect(upload.status).toBe(201);
+    const document = await upload.json() as { id: string; chunkCount: number };
+    expect(document.chunkCount).toBe(2);
+
+    const keywordResponse = await fetch(`${apiUrl}/api/documents/search`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "Alpine flora" }),
+    });
+    const keywordMatches = await keywordResponse.json() as Array<{ text: string }>;
+    expect(keywordMatches).toHaveLength(1);
+    expect(keywordMatches[0].text).toContain("Alpine flora");
+
+    const semanticResponse = await fetch(`${apiUrl}/api/documents/search`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "mountain plant species" }),
+    });
+    const semanticMatches = await semanticResponse.json() as Array<{ semanticSimilarity: number }>;
+    expect(semanticMatches[0].semanticSimilarity).toBeCloseTo(1);
+
+    const removed = await fetch(`${apiUrl}/api/documents/${document.id}`, { method: "DELETE" });
+    expect(removed.status).toBe(204);
+    const remaining = await fetch(`${apiUrl}/api/documents`);
+    expect(await remaining.json()).toEqual([]);
+  });
+
+  it("rejects unsupported binary documents", async () => {
+    const form = new FormData();
+    form.append("file", new Blob(["not parsed"], { type: "application/pdf" }), "scan.pdf");
+    const response = await fetch(`${apiUrl}/api/documents/upload`, { method: "POST", body: form });
+    expect(response.status).toBe(415);
+  });
+});

@@ -23,6 +23,7 @@ OLLAMA_TAGS_URL = f"{BASE_URL}/api/tags"
 OLLAMA_SHOW_URL = f"{BASE_URL}/api/show"
 OLLAMA_PS_URL = f"{BASE_URL}/api/ps"
 OLLAMA_PULL_URL = f"{BASE_URL}/api/pull"
+OLLAMA_EMBED_URL = f"{BASE_URL}/api/embed"
 
 SYSTEM_PROMPT = "You are PersonaAI, a helpful local AI assistant. Answer clearly and concisely."
 
@@ -180,6 +181,30 @@ def count_prompt_tokens(
     if isinstance(prompt_tokens, bool) or not isinstance(prompt_tokens, int) or prompt_tokens < 0:
         raise ValueError("Ollama did not return a valid prompt_eval_count")
     return prompt_tokens
+
+
+def embed_texts(texts: list[str], *, timeout: float = 30.0) -> list[list[float]]:
+    if not texts or any(not isinstance(text, str) or not text.strip() for text in texts):
+        raise ValueError("texts must contain non-empty strings")
+    response = requests.post(
+        OLLAMA_EMBED_URL,
+        json={"model": settings.ollama_embedding_model, "input": texts},
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    embeddings = response.json().get("embeddings")
+    if (
+        not isinstance(embeddings, list)
+        or len(embeddings) != len(texts)
+        or any(
+            not isinstance(vector, list)
+            or not vector
+            or any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in vector)
+            for vector in embeddings
+        )
+    ):
+        raise ValueError("Ollama returned invalid embeddings")
+    return [[float(value) for value in vector] for vector in embeddings]
 
 
 def _resolve_options(

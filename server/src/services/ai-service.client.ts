@@ -1,8 +1,14 @@
 type ChatRequest = {
   message: string;
   conversationId?: string;
-  context?: Record<string, unknown>;
+  context?: Record<string, string>;
   messages?: Array<{ role: "user" | "assistant"; content: string }>;
+};
+
+type ArchiveRequest = {
+  conversationId: string;
+  messages: Array<{ role: "user" | "assistant"; content: string; sourceIndex: number }>;
+  existingTopics: string[];
 };
 
 export class AIServiceClient {
@@ -128,6 +134,45 @@ export class AIServiceClient {
       body: JSON.stringify(payload),
       signal,
     });
+  }
+
+  async generateConversationArchive(payload: ArchiveRequest): Promise<{
+    conversationId: string;
+    chunks: Array<{
+      topic: string;
+      summary: string;
+      importantFacts: string[];
+      decisions: string[];
+      reasoning: string[];
+      constraints: string[];
+      unresolvedQuestions: string[];
+      sourceStartIndex: number;
+      sourceEndIndex: number;
+      status: "current" | "superseded";
+    }>;
+  }> {
+    return this.request("/api/memory/archive", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async embedTexts(texts: string[]): Promise<number[][]> {
+    const response = await this.request<{ embeddings: number[][] }>("/api/memory/embed", {
+      method: "POST",
+      body: JSON.stringify({ texts }),
+    });
+    if (
+      !Array.isArray(response.embeddings)
+      || response.embeddings.length !== texts.length
+      || response.embeddings.some((vector) =>
+        !Array.isArray(vector) || vector.length === 0
+        || vector.some((value) => typeof value !== "number" || !Number.isFinite(value))
+      )
+    ) {
+      throw new Error("AI service returned invalid memory embeddings");
+    }
+    return response.embeddings;
   }
 
   async uploadDocument(payload: { name: string; buffer: Buffer }): Promise<{ id: string; name: string; createdAt: string }> {
