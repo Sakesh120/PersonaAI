@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react"
 import PersonaLogo from "./PersonaLogo"
 import SidebarUserProfile from "./SidebarUserProfile" // NEW (Code 2)
-import { listDocuments, uploadDocument } from "../services/api"
+import { deleteDocument, listDocuments, uploadDocument } from "../services/api"
 
 interface SavedFile {
   id: string
@@ -14,6 +14,7 @@ interface SavedFile {
   indexed?: boolean
   indexingError?: string
   remote?: boolean
+  uploading?: boolean
 }
 
 interface FilesScreenProps {
@@ -54,19 +55,22 @@ function FilesScreen({
         }
       } catch (error) {
         console.error("Could not load files:", error)
+        setServiceError(error instanceof Error ? error.message : "Could not load saved files.")
       }
 
       try {
         const documents = await listDocuments()
-        const savedNames = new Set(savedFiles.map((file) => file.name))
+        const documentIds = new Set(documents.map((document) => document.id))
+        savedFiles = savedFiles.filter((file) => !file.indexed || documentIds.has(file.id))
+        const savedIds = new Set(savedFiles.map((file) => file.id))
         const remoteFiles: SavedFile[] = documents
-          .filter((document) => !savedNames.has(document.name))
+          .filter((document) => !savedIds.has(document.id))
           .map((document) => ({
             id: document.id,
             name: document.name,
             storedName: document.name,
-            size: 0,
-            type: "Indexed document",
+            size: document.size,
+            type: document.mimeType,
             path: "",
             uploadedAt: document.createdAt,
             indexed: true,
@@ -109,10 +113,14 @@ function FilesScreen({
       const newFiles = await window.electronAPI.selectFiles()
 
       if (newFiles.length > 0) {
-        setFiles((previousFiles) => [...previousFiles, ...newFiles])
+        setFiles((previousFiles) => {
+          const existingIds = new Set(previousFiles.map((file) => file.id))
+          return [...previousFiles, ...newFiles.filter((file) => !existingIds.has(file.id))]
+        })
       }
+      setServiceError("")
     } catch (error) {
-      console.error("File selection error:", error)
+      setServiceError(error instanceof Error ? error.message : "Could not upload selected files.")
     }
   }
 
@@ -128,9 +136,10 @@ function FilesScreen({
         name: file.name,
         storedName: file.name,
         size: file.size,
-        type: file.type || "File",
+        type: file.type || "application/octet-stream",
         path: URL.createObjectURL(file),
         uploadedAt: new Date().toISOString(),
+        uploading: true,
       }))
       setFiles((previousFiles) => [...previousFiles, ...localFiles])
 
@@ -140,13 +149,22 @@ function FilesScreen({
           const document = await uploadDocument(file)
           setFiles((previousFiles) => previousFiles.map((item) =>
             item.id === localFile.id
-              ? { ...item, id: document.id, indexed: true }
+              ? {
+                ...item,
+                id: document.id,
+                name: document.name,
+                size: document.size,
+                type: document.mimeType,
+                uploadedAt: document.createdAt,
+                indexed: true,
+                uploading: false,
+              }
               : item
           ))
         } catch (error) {
           setFiles((previousFiles) => previousFiles.map((item) =>
             item.id === localFile.id
-              ? { ...item, indexingError: error instanceof Error ? error.message : "Upload failed." }
+              ? { ...item, uploading: false, indexingError: error instanceof Error ? error.message : "Upload failed." }
               : item
           ))
         }
@@ -158,34 +176,20 @@ function FilesScreen({
 
   // Remove file
   const handleRemoveFile = async (id: string) => {
-    if (files.find((file) => file.id === id)?.remote) {
-      return
-    }
-
-    if (!window.electronAPI?.isElectron) {
-      setFiles((previousFiles) => {
-        const file = previousFiles.find((item) => item.id === id)
-
-        if (file?.path.startsWith("blob:")) {
-          URL.revokeObjectURL(file.path)
-        }
-
-        return previousFiles.filter((item) => item.id !== id)
-      })
-
-      return
-    }
-
+    const file = files.find((item) => item.id === id)
+    if (!file) return
     try {
-      const deleted = await window.electronAPI.deleteFile(id)
-
-      if (deleted) {
-        setFiles((previousFiles) =>
-          previousFiles.filter((file) => file.id !== id)
-        )
+      if (window.electronAPI?.isElectron) {
+        const deleted = await window.electronAPI.deleteFile(id)
+        if (!deleted) throw new Error("The document could not be deleted.")
+      } else if (file.indexed || file.remote) {
+        await deleteDocument(id)
       }
+      if (file.path.startsWith("blob:")) URL.revokeObjectURL(file.path)
+      setFiles((previousFiles) => previousFiles.filter((item) => item.id !== id))
+      setServiceError("")
     } catch (error) {
-      console.error("Could not delete file:", error)
+      setServiceError(error instanceof Error ? error.message : "Could not delete the document.")
     }
   }
 
@@ -469,7 +473,7 @@ function FilesScreen({
 
             {serviceError && (
               <p role="alert" className="mt-3 text-sm text-amber-300">
-                Document service unavailable: {serviceError}
+                Document action failed: {serviceError}
               </p>
             )}
 
@@ -553,11 +557,16 @@ function FilesScreen({
                           {file.type || "File"}
                         </span>
 
-                        <span title={file.indexingError} className={file.indexed || file.remote ? "text-emerald-400" : file.indexingError ? "text-amber-300" : "text-gray-500"}>
-                          {file.indexed ? "Uploaded" : file.indexingError ? "Upload failed" : file.remote ? "On AI service" : "Saved locally"}
+                        <span title={file.indexingError} className={file.indexed ? "text-emerald-400" : file.indexingError ? "text-amber-300" : file.uploading ? "text-blue-300" : "text-gray-500"}>
+                          {file.indexed ? "Indexed" : file.uploading ? "Uploading…" : file.indexingError ? "Upload failed" : "Saved locally"}
                         </span>
 
                       </div>
+                      {file.indexingError && (
+                        <p role="alert" className="mt-1 text-xs text-amber-300">
+                          {file.indexingError}
+                        </p>
+                      )}
 
                     </div>
                   </div>
@@ -568,7 +577,7 @@ function FilesScreen({
                     <button
                       type="button"
                       onClick={() => handleOpenFile(file.id)}
-                      disabled={!file.path}
+                      disabled={!file.path || file.uploading}
                       className="rounded-xl border border-blue-400/10 bg-blue-500/5 px-4 py-2 text-sm text-blue-400 transition-all duration-200 hover:bg-blue-500/15 hover:text-blue-300 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       Open
@@ -577,7 +586,7 @@ function FilesScreen({
                     <button
                       type="button"
                       onClick={() => handleRemoveFile(file.id)}
-                      disabled={file.remote}
+                      disabled={file.uploading}
                       className="rounded-xl border border-red-400/10 bg-red-500/5 px-4 py-2 text-sm text-red-400 transition-all duration-200 hover:bg-red-500/15 hover:text-red-300 disabled:cursor-not-allowed disabled:opacity-40"
                     >
                       Remove

@@ -72,8 +72,34 @@ describe("local document retrieval", () => {
     );
     const upload = await fetch(`${apiUrl}/api/documents/upload`, { method: "POST", body: form });
     expect(upload.status).toBe(201);
-    const document = await upload.json() as { id: string; chunkCount: number };
+    const document = await upload.json() as {
+      id: string;
+      name: string;
+      mimeType: string;
+      size: number;
+      chunkCount: number;
+    };
+    expect(document).toMatchObject({
+      name: "field-notes.txt",
+      mimeType: "text/plain",
+      size: new TextEncoder().encode(
+        "Alpine flora includes hardy plants adapted to cold mountain conditions.\n\n"
+          + "Desert ecosystems conserve water through specialized root systems.",
+      ).length,
+    });
     expect(document.chunkCount).toBe(2);
+
+    const listedResponse = await fetch(`${apiUrl}/api/documents`);
+    const listed = await listedResponse.json() as Array<{ id: string; name: string; mimeType: string; size: number }>;
+    expect(listed).toContainEqual({
+      id: document.id,
+      name: "field-notes.txt",
+      mimeType: "text/plain",
+      size: document.size,
+      createdAt: expect.any(String),
+      updatedAt: expect.any(String),
+      chunkCount: 2,
+    });
 
     const keywordResponse = await fetch(`${apiUrl}/api/documents/search`, {
       method: "POST",
@@ -92,10 +118,51 @@ describe("local document retrieval", () => {
     const semanticMatches = await semanticResponse.json() as Array<{ semanticSimilarity: number }>;
     expect(semanticMatches[0].semanticSimilarity).toBeCloseTo(1);
 
+    const duplicateNameForm = new FormData();
+    duplicateNameForm.append(
+      "file",
+      new Blob(["Coastal tide pools support resilient marine life."], { type: "application/octet-stream" }),
+      "field-notes.txt",
+    );
+    const duplicateNameUpload = await fetch(`${apiUrl}/api/documents/upload`, {
+      method: "POST",
+      body: duplicateNameForm,
+    });
+    expect(duplicateNameUpload.status).toBe(201);
+    const duplicateNameDocument = await duplicateNameUpload.json() as {
+      id: string;
+      name: string;
+      mimeType: string;
+    };
+    expect(duplicateNameDocument.name).toBe(document.name);
+    expect(duplicateNameDocument.id).not.toBe(document.id);
+    expect(duplicateNameDocument.mimeType).toBe("text/plain");
+
+    const duplicateListing = await fetch(`${apiUrl}/api/documents`);
+    const duplicateDocuments = await duplicateListing.json() as Array<{ id: string; name: string }>;
+    expect(duplicateDocuments.filter((item) => item.name === "field-notes.txt")).toHaveLength(2);
+    expect(new Set(duplicateDocuments.map((item) => item.id)).size).toBe(2);
+
     const removed = await fetch(`${apiUrl}/api/documents/${document.id}`, { method: "DELETE" });
     expect(removed.status).toBe(204);
+    expect((database.prepare("SELECT COUNT(*) AS count FROM document_chunks WHERE document_id = ?")
+      .get(document.id) as { count: number }).count).toBe(0);
     const remaining = await fetch(`${apiUrl}/api/documents`);
-    expect(await remaining.json()).toEqual([]);
+    expect(await remaining.json()).toMatchObject([{
+      id: duplicateNameDocument.id,
+      name: "field-notes.txt",
+    }]);
+    const deletedSearch = await fetch(`${apiUrl}/api/documents/search`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ query: "desert water ecosystems" }),
+    });
+    expect(await deletedSearch.json()).toEqual([]);
+    const deleteRemaining = await fetch(`${apiUrl}/api/documents/${duplicateNameDocument.id}`, {
+      method: "DELETE",
+    });
+    expect(deleteRemaining.status).toBe(204);
+    expect(await (await fetch(`${apiUrl}/api/documents`)).json()).toEqual([]);
   });
 
   it("rejects unsupported binary documents", async () => {

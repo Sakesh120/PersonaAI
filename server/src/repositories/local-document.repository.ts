@@ -11,6 +11,7 @@ interface DocumentRow {
   id: string;
   name: string;
   mime_type: string;
+  size: number;
   created_at: string;
   updated_at: string;
   chunk_count: number;
@@ -29,6 +30,7 @@ function documentRecord(row: DocumentRow) {
     id: row.id,
     name: row.name,
     mimeType: row.mime_type,
+    size: row.size,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     chunkCount: row.chunk_count,
@@ -39,9 +41,10 @@ export function createLocalDocument(
   name: string,
   mimeType: string,
   chunks: DocumentChunkInput[],
+  size = 0,
 ) {
-  if (!name.trim() || !mimeType.trim() || !chunks.length) {
-    throw new Error("Document name, media type, and at least one text chunk are required");
+  if (!name.trim() || !mimeType.trim() || !chunks.length || !Number.isSafeInteger(size) || size < 0) {
+    throw new Error("Document name, media type, size, and at least one text chunk are required");
   }
   if (chunks.some((chunk) =>
     !chunk.text.trim()
@@ -55,9 +58,9 @@ export function createLocalDocument(
   const now = new Date().toISOString();
   const save = database.transaction(() => {
     database.prepare(`
-      INSERT INTO documents (id, name, mime_type, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(id, name.trim(), mimeType, now, now);
+      INSERT INTO documents (id, name, mime_type, size, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(id, name.trim(), mimeType, size, now, now);
     const insertChunk = database.prepare(`
       INSERT INTO document_chunks (id, document_id, chunk_index, text, embedding_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -77,7 +80,7 @@ export function createLocalDocument(
 
 export function listLocalDocuments() {
   const rows = database.prepare(`
-    SELECT d.id, d.name, d.mime_type, d.created_at, d.updated_at,
+    SELECT d.id, d.name, d.mime_type, d.size, d.created_at, d.updated_at,
       COUNT(c.id) AS chunk_count
     FROM documents d
     LEFT JOIN document_chunks c ON c.document_id = d.id
@@ -89,7 +92,7 @@ export function listLocalDocuments() {
 
 export function getLocalDocument(id: string) {
   const row = database.prepare(`
-    SELECT d.id, d.name, d.mime_type, d.created_at, d.updated_at,
+    SELECT d.id, d.name, d.mime_type, d.size, d.created_at, d.updated_at,
       COUNT(c.id) AS chunk_count
     FROM documents d
     LEFT JOIN document_chunks c ON c.document_id = d.id

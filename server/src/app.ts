@@ -36,6 +36,27 @@ app.use(cors());
 app.use(express.json());
 
 const aiClient = new AIServiceClient(env.aiServiceUrl);
+const FALLBACK_DOCUMENT_MIME_TYPES: Record<string, string> = {
+  txt: "text/plain",
+  md: "text/markdown",
+  markdown: "text/markdown",
+  csv: "text/csv",
+  json: "application/json",
+  xml: "application/xml",
+  yaml: "application/yaml",
+  yml: "application/yaml",
+  toml: "application/toml",
+  ts: "text/typescript",
+  tsx: "text/typescript",
+  js: "text/javascript",
+  jsx: "text/javascript",
+  py: "text/x-python",
+  sql: "application/sql",
+  css: "text/css",
+  html: "text/html",
+  log: "text/plain",
+  rst: "text/plain",
+};
 
 function splitOversizedText(text: string, limit: number): string[] {
   const sentences = text.split(/(?<=[.!?])\s+/);
@@ -140,6 +161,9 @@ app.post(
         return res.status(400).json({ error: "file is required" });
       }
       const extension = file.originalname.toLowerCase().split(".").pop() || "";
+      const mimeType = file.mimetype === "application/octet-stream"
+        ? FALLBACK_DOCUMENT_MIME_TYPES[extension] || file.mimetype
+        : file.mimetype || FALLBACK_DOCUMENT_MIME_TYPES[extension] || "text/plain";
       const supportedExtensions = new Set([
         "txt", "md", "markdown", "csv", "json", "xml", "yaml", "yml", "toml",
         "ts", "tsx", "js", "jsx", "py", "sql", "css", "html", "log", "rst",
@@ -164,8 +188,9 @@ app.post(
       const chunks = await embedDocumentChunks(textChunks);
       const result = createLocalDocument(
         file.originalname,
-        file.mimetype || "text/plain",
+        mimeType,
         chunks,
+        file.size,
       );
       res.status(201).json(result);
     } catch (error) {

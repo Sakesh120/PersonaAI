@@ -33,7 +33,11 @@ export interface ChatSummary {
 export interface DocumentSummary {
   id: string
   name: string
+  mimeType: string
+  size: number
   createdAt: string
+  updatedAt: string
+  chunkCount: number
 }
 
 export interface UserProfileEntry {
@@ -100,4 +104,8 @@ export function uploadDocument(file: File) {
     method: "POST",
     body: formData,
   })
+}
+
+export function deleteDocument(id: string) {
+  return request<void>(`/api/documents/${encodeURIComponent(id)}`, { method: "DELETE" })
 }

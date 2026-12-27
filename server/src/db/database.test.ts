@@ -41,7 +41,7 @@ describe("transactional SQLite schema migrations", () => {
     const db = new Database(dbPath);
     db.pragma("foreign_keys = ON");
     const firstApplied = applyMigrations(db);
-    expect(firstApplied).toEqual([1, 2, 3]);
+    expect(firstApplied).toEqual([1, 2, 3, 4]);
 
     const secondApplied = applyMigrations(db);
     expect(secondApplied).toEqual([]);

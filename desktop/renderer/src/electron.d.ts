@@ -6,6 +6,8 @@ interface SavedFile {
   type: string
   path: string
   uploadedAt: string
+  indexed?: boolean
+  indexingError?: string
 }
 
 interface ElectronAPI {

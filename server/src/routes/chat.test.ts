@@ -21,7 +21,10 @@ let mockAiUrl = "";
 let apiServer: http.Server;
 let apiUrl = "";
 let recordedRequests: RecordedRequest[] = [];
-let mockMode: "ok" | "empty" | "abort-mid-stream" | "error-502" = "ok";
+let mockMode: "ok" | "empty" | "abort-mid-stream" | "error-502" | "delayed-archive" | "archive-error" = "ok";
+let archiveGate: Promise<void> | undefined;
+let releaseArchiveGate: (() => void) | undefined;
+let archiveJobStatusAtStreamEnd: string | undefined;
 
 async function listen(server: http.Server): Promise<string> {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -62,6 +65,15 @@ describe("chat continuity API", () => {
       }
 
       if (req.url === "/api/memory/archive") {
+        if (mockMode === "archive-error") {
+          res.statusCode = 502;
+          res.setHeader("Content-Type", "application/json");
+          res.end(JSON.stringify({ detail: "mock archive failure" }));
+          return;
+        }
+        if (mockMode === "delayed-archive" && archiveGate) {
+          await archiveGate;
+        }
         const messages = body.messages || [];
         res.setHeader("Content-Type", "application/json");
         res.end(JSON.stringify({
@@ -137,14 +149,29 @@ describe("chat continuity API", () => {
     const dbModule = await import("../db/database.js");
     database = dbModule.database;
     const { app } = await import("../app.js");
-    apiServer = http.createServer(app);
+    apiServer = http.createServer((req, res) => {
+      if (req.url === "/api/chats/conv-async-archive/messages/stream") {
+        const endResponse = res.end.bind(res);
+        res.end = (() => {
+          const job = database.prepare(
+            "SELECT status FROM archive_jobs WHERE conversation_id = ?"
+          ).get("conv-async-archive") as { status: string } | undefined;
+          archiveJobStatusAtStreamEnd = job?.status;
+          return endResponse();
+        }) as typeof res.end;
+      }
+      app(req, res);
+    });
     apiUrl = await listen(apiServer);
   });
 
   beforeEach(() => {
     recordedRequests = [];
     mockMode = "ok";
-    database.exec("DELETE FROM messages; DELETE FROM chats;");
+    archiveGate = undefined;
+    releaseArchiveGate = undefined;
+    archiveJobStatusAtStreamEnd = undefined;
+    database.exec("DELETE FROM documents; DELETE FROM messages; DELETE FROM chats;");
   });
 
   afterAll(async () => {
@@ -281,6 +308,221 @@ describe("chat continuity API", () => {
     expect(recordedRequests[0].body.context?.user_profile).toContain("Prefers concise");
     expect(recordedRequests[0].body.context?.conversation_memory).toContain("React libraries");
     expect(recordedRequests[0].body.context?.document_rag).toContain("component libraries");
+    expect(recordedRequests[0].body.context?.document_rag).toContain("original filename: react-guide.txt");
+    expect(recordedRequests[0].body.context?.document_rag).toContain("Document ID: doc-react");
+    expect(recordedRequests[0].body.context?.document_rag).toContain("chunk ID: doc-chunk-react");
+    expect(recordedRequests[0].body.context?.document_rag).toContain("evidence is insufficient");
+  });
+
+  it("tells the model when uploaded documents have no relevant retrieved passages", async () => {
+    const now = new Date().toISOString();
+    database.prepare(`
+      INSERT INTO documents (id, name, mime_type, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run("doc-unrelated", "unrelated.txt", "text/plain", now, now);
+    database.prepare(`
+      INSERT INTO document_chunks (id, document_id, chunk_index, text, embedding_json, created_at)
+      VALUES (?, ?, ?, ?, NULL, ?)
+    `).run("unrelated-chunk", "doc-unrelated", 0, "This passage is about alpine flowers.", now);
+
+    await fetch(`${apiUrl}/api/chats`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "conv-no-document-evidence", title: "No evidence" }),
+    });
+    const response = await fetch(`${apiUrl}/api/chats/conv-no-document-evidence/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "What does my document say about ocean currents?" }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(recordedRequests[0].body.context?.document_rag).toContain("No relevant passages were retrieved");
+  });
+
+  it("finishes a milestone stream before archive generation completes and persists the job", async () => {
+    const now = new Date().toISOString();
+    database.prepare(
+      "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)"
+    ).run("conv-async-archive", "Async archive", now, now);
+    const insertMessage = database.prepare(
+      "INSERT INTO messages (id, content, role, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)"
+    );
+    for (let index = 0; index < 6; index += 1) {
+      insertMessage.run(
+        `async-archive-${index}`,
+        `Prior message ${index}`,
+        index % 2 === 0 ? "user" : "ai",
+        "conv-async-archive",
+        new Date(Date.now() + index).toISOString(),
+      );
+    }
+    mockMode = "delayed-archive";
+    archiveGate = new Promise<void>((resolve) => {
+      releaseArchiveGate = resolve;
+    });
+
+    const response = await fetch(`${apiUrl}/api/chats/conv-async-archive/messages/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Trigger archive" }),
+    });
+    expect(response.status).toBe(200);
+    expect(await Promise.race([
+      response.text(),
+      new Promise<string>((_resolve, reject) => setTimeout(() => reject(new Error("stream waited for archive")), 1000)),
+    ])).toBe("Hello world!");
+    expect(archiveJobStatusAtStreamEnd).toBe("pending");
+
+    const messagesResponse = await fetch(`${apiUrl}/api/chats/conv-async-archive/messages`);
+    const messages = await messagesResponse.json() as Array<{ role: string; content: string }>;
+    expect(messages).toHaveLength(8);
+    expect(messages[7]).toMatchObject({ role: "ai", content: "Hello world!" });
+
+    const { getArchiveJob } = await import("../db/archive-jobs.repository.js");
+    expect(getArchiveJob("conv-async-archive")?.status).toBe("pending");
+    expect(recordedRequests.filter((request) => request.path === "/api/memory/archive")).toHaveLength(1);
+    expect((database.prepare(
+      "SELECT COUNT(*) AS count FROM archive_jobs WHERE conversation_id = ?"
+    ).get("conv-async-archive") as { count: number }).count).toBe(1);
+
+    const repeatedResponse = await fetch(`${apiUrl}/api/chats/conv-async-archive/messages/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Another request while archiving" }),
+    });
+    expect(repeatedResponse.status).toBe(200);
+    expect(await repeatedResponse.text()).toBe("Hello world!");
+    expect(recordedRequests.filter((request) => request.path === "/api/memory/archive")).toHaveLength(1);
+
+    const { retryPendingArchiveJobs } = await import("./chat.js");
+    expect(await retryPendingArchiveJobs()).toBe(0);
+    expect(recordedRequests.filter((request) => request.path === "/api/memory/archive")).toHaveLength(1);
+
+    releaseArchiveGate?.();
+    for (let attempt = 0; attempt < 100 && getArchiveJob("conv-async-archive")?.status !== "succeeded"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(getArchiveJob("conv-async-archive")?.status).toBe("succeeded");
+    expect(recordedRequests.filter((request) => request.path === "/api/memory/archive")).toHaveLength(1);
+  });
+
+  it("recovers a persisted pending archive job on startup", async () => {
+    const now = new Date().toISOString();
+    database.prepare(
+      "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)"
+    ).run("conv-startup-recovery", "Startup recovery", now, now);
+    const insertMessage = database.prepare(
+      "INSERT INTO messages (id, content, role, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)"
+    );
+    for (let index = 0; index < 8; index += 1) {
+      insertMessage.run(
+        `startup-recovery-${index}`,
+        `Persisted message ${index}`,
+        index % 2 === 0 ? "user" : "ai",
+        "conv-startup-recovery",
+        new Date(Date.now() + index).toISOString(),
+      );
+    }
+    const { getArchiveJob, recordArchiveJobPending } = await import("../db/archive-jobs.repository.js");
+    recordArchiveJobPending("conv-startup-recovery", 8);
+    expect(getArchiveJob("conv-startup-recovery")?.status).toBe("pending");
+
+    const { initializeServer } = await import("../startup.js");
+    expect(await initializeServer()).toBe(1);
+    expect(getArchiveJob("conv-startup-recovery")?.status).toBe("succeeded");
+    expect(recordedRequests.filter((request) => request.path === "/api/memory/archive")).toHaveLength(1);
+  });
+
+  it("returns a non-streaming chat response before archive generation completes", async () => {
+    const now = new Date().toISOString();
+    database.prepare(
+      "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)"
+    ).run("conv-async-nonstream", "Async non-stream", now, now);
+    const insertMessage = database.prepare(
+      "INSERT INTO messages (id, content, role, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)"
+    );
+    for (let index = 0; index < 6; index += 1) {
+      insertMessage.run(
+        `async-nonstream-${index}`,
+        `Prior message ${index}`,
+        index % 2 === 0 ? "user" : "ai",
+        "conv-async-nonstream",
+        new Date(Date.now() + index).toISOString(),
+      );
+    }
+    mockMode = "delayed-archive";
+    archiveGate = new Promise<void>((resolve) => {
+      releaseArchiveGate = resolve;
+    });
+
+    const response = await fetch(`${apiUrl}/api/chats/conv-async-nonstream/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Trigger archive" }),
+    });
+    expect(response.status).toBe(200);
+    const body = await Promise.race([
+      response.json(),
+      new Promise<never>((_resolve, reject) =>
+        setTimeout(() => reject(new Error("chat response waited for archive")), 1000)
+      ),
+    ]) as { assistantMessage: { content: string } };
+    expect(body.assistantMessage.content).toBe("non-stream reply");
+
+    const { getArchiveJob } = await import("../db/archive-jobs.repository.js");
+    expect(getArchiveJob("conv-async-nonstream")?.status).toBe("pending");
+    releaseArchiveGate?.();
+    for (let attempt = 0; attempt < 100 && getArchiveJob("conv-async-nonstream")?.status !== "succeeded"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(getArchiveJob("conv-async-nonstream")?.status).toBe("succeeded");
+  });
+
+  it("keeps a completed response when archive generation fails and retries the durable job", async () => {
+    const now = new Date().toISOString();
+    database.prepare(
+      "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)"
+    ).run("conv-archive-failure", "Archive failure", now, now);
+    const insertMessage = database.prepare(
+      "INSERT INTO messages (id, content, role, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)"
+    );
+    for (let index = 0; index < 6; index += 1) {
+      insertMessage.run(
+        `archive-failure-${index}`,
+        `Prior message ${index}`,
+        index % 2 === 0 ? "user" : "ai",
+        "conv-archive-failure",
+        new Date(Date.now() + index).toISOString(),
+      );
+    }
+    mockMode = "archive-error";
+
+    const response = await fetch(`${apiUrl}/api/chats/conv-archive-failure/messages/stream`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Trigger failing archive" }),
+    });
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("Hello world!");
+
+    const { getArchiveJob } = await import("../db/archive-jobs.repository.js");
+    const { retryPendingArchiveJobs } = await import("./chat.js");
+    for (let attempt = 0; attempt < 100 && getArchiveJob("conv-archive-failure")?.status !== "failed"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(getArchiveJob("conv-archive-failure")?.status).toBe("failed");
+    expect(getArchiveJob("conv-archive-failure")?.lastError).toContain("mock archive failure");
+    expect((await (await fetch(`${apiUrl}/api/chats/conv-archive-failure/messages`)).json())
+      .map((message: { role: string }) => message.role)).toEqual([
+        "user", "ai", "user", "ai", "user", "ai", "user", "ai",
+      ]);
+
+    database.prepare("UPDATE archive_jobs SET next_retry_at = ? WHERE conversation_id = ?")
+      .run(new Date(Date.now() - 1000).toISOString(), "conv-archive-failure");
+    mockMode = "ok";
+    expect(await retryPendingArchiveJobs()).toBe(1);
+    expect(getArchiveJob("conv-archive-failure")?.status).toBe("succeeded");
   });
 
   it("generates and indexes topic memory after an eight-message chat milestone", async () => {
@@ -299,6 +541,10 @@ describe("chat continuity API", () => {
       expect(response.status).toBe(200);
     }
 
+    const { getArchiveJob } = await import("../db/archive-jobs.repository.js");
+    for (let attempt = 0; attempt < 100 && getArchiveJob("conv-archive")?.status !== "succeeded"; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
     const archiveRequests = recordedRequests.filter((request) => request.path === "/api/memory/archive");
     expect(archiveRequests).toHaveLength(1);
     const response = await fetch(`${apiUrl}/api/conversations/conv-archive`);

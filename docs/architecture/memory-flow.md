@@ -13,7 +13,8 @@ Desktop
           -> keeps mandatory instructions and current query; budgets optional context/history
           -> Ollama receives the final untruncated messages
       -> persist completed assistant response
-      -> at eight-message milestones, request a topic archive update
+      -> at eight-message milestones, persist an archive job before completing the response
+      -> generate the archive asynchronously; recover pending/due jobs at server startup
           -> validate the full local-model response
           -> optionally embed topic chunks
           -> transactionally upsert archive and index records
@@ -36,4 +37,4 @@ The Node API sends profile, archive, and document context in distinct optional s
 
 ## Known gaps
 
-The inspected repository had no operational ChromaDB instance or document retriever. The Node API now indexes supported UTF-8 text files in the existing SQLite database; PDF and other binary document parsing remain unsupported. Archive generation depends on the configured local chat model and runs on eight-message milestones; embedding-based ranking depends on a local embedding model, with keyword search as fallback.
+The inspected repository had no operational ChromaDB instance or document retriever. The Node API now indexes supported UTF-8 text files in the existing SQLite database; PDF and other binary document parsing remain unsupported. Archive generation depends on the configured local chat model and runs on eight-message milestones; durable pending/due jobs are retried at startup. Embedding-based ranking depends on a local embedding model, with keyword search as fallback.

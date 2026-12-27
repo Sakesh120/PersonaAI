@@ -143,6 +143,14 @@ export const migrations: readonly SchemaMigration[] = [
         ON archive_jobs (status, next_retry_at);
     `,
   },
+  {
+    version: 4,
+    name: "document_file_size",
+    sql: `
+      ALTER TABLE documents
+        ADD COLUMN size INTEGER NOT NULL DEFAULT 0 CHECK (size >= 0);
+    `,
+  },
 ];
 
 export const schema = migrations.map((migration) => migration.sql).join("\n");

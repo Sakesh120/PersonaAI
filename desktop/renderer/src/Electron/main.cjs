@@ -1,4 +1,5 @@
 const { app, BrowserWindow, ipcMain, dialog, shell } = require("electron")
+const { randomUUID } = require("node:crypto")
 const path = require("path")
 const fs = require("fs")
 
@@ -6,10 +7,35 @@ const FILES_DIR = path.join(app.getPath("userData"), "PersonaAI-Files")
 const FILES_DB = path.join(FILES_DIR, "files.json")
 const API_BASE_URL = (process.env.PERSONA_API_URL || process.env.VITE_API_URL || "http://127.0.0.1:3001").replace(/\/$/, "")
 
-async function indexDocument(filePath) {
+function mimeTypeForPath(filePath) {
+  const types = {
+    ".txt": "text/plain",
+    ".md": "text/markdown",
+    ".markdown": "text/markdown",
+    ".csv": "text/csv",
+    ".json": "application/json",
+    ".xml": "application/xml",
+    ".yaml": "application/yaml",
+    ".yml": "application/yaml",
+    ".toml": "application/toml",
+    ".ts": "text/typescript",
+    ".tsx": "text/typescript",
+    ".js": "text/javascript",
+    ".jsx": "text/javascript",
+    ".py": "text/x-python",
+    ".sql": "application/sql",
+    ".css": "text/css",
+    ".html": "text/html",
+    ".log": "text/plain",
+    ".rst": "text/plain",
+  }
+  return types[path.extname(filePath).toLowerCase()] || "application/octet-stream"
+}
+
+async function indexDocument(filePath, originalName, mimeType) {
   const formData = new FormData()
   const contents = fs.readFileSync(filePath)
-  formData.append("file", new Blob([contents]), path.basename(filePath))
+  formData.append("file", new Blob([contents], { type: mimeType }), originalName)
 
   const response = await fetch(`${API_BASE_URL}/api/documents/upload`, {
     method: "POST",
@@ -18,8 +44,16 @@ async function indexDocument(filePath) {
 
   if (!response.ok) {
     const responseText = await response.text()
-    throw new Error(responseText || `Upload failed (${response.status})`)
+    let message = responseText
+    try {
+      const body = JSON.parse(responseText)
+      message = body.error || body.details || responseText
+    } catch {
+      message = responseText
+    }
+    throw new Error(message || `Upload failed (${response.status})`)
   }
+  return response.json()
 }
 
 function ensureStorage() {
@@ -34,12 +68,11 @@ function ensureStorage() {
 
 function readFiles() {
   ensureStorage()
-
-  try {
-    return JSON.parse(fs.readFileSync(FILES_DB, "utf8"))
-  } catch {
-    return []
+  const files = JSON.parse(fs.readFileSync(FILES_DB, "utf8"))
+  if (!Array.isArray(files)) {
+    throw new Error("Saved file data must be an array")
   }
+  return files
 }
 
 function saveFileList(files) {
@@ -89,44 +122,57 @@ ipcMain.handle("files:select", async () => {
   const newFiles = []
 
   for (const sourcePath of result.filePaths) {
-    try {
-      const originalName = path.basename(sourcePath)
+    const originalName = path.basename(sourcePath)
+    const mimeType = mimeTypeForPath(sourcePath)
+    const fileInfo = {
+      id: randomUUID(),
+      name: originalName,
+      storedName: "",
+      size: 0,
+      type: mimeType,
+      path: "",
+      uploadedAt: new Date().toISOString(),
+      indexed: false,
+    }
 
+    try {
       const safeName = `${Date.now()}-${Math.random()
         .toString(36)
         .slice(2, 8)}-${originalName}`
 
       const destinationPath = path.join(FILES_DIR, safeName)
-
       fs.copyFileSync(sourcePath, destinationPath)
-
       const stats = fs.statSync(destinationPath)
-
-      const fileInfo = {
-        id: `${Date.now()}-${Math.random()
-          .toString(36)
-          .slice(2, 10)}`,
-
-        name: originalName,
-        storedName: safeName,
-        size: stats.size,
-        type: path.extname(originalName).toLowerCase(),
-        path: destinationPath,
-        uploadedAt: new Date().toISOString(),
-      }
+      fileInfo.storedName = safeName
+      fileInfo.size = stats.size
+      fileInfo.path = destinationPath
 
       try {
-        await indexDocument(destinationPath)
+        const document = await indexDocument(destinationPath, originalName, mimeType)
+        fileInfo.id = document.id
+        fileInfo.name = document.name
+        fileInfo.size = document.size
+        fileInfo.type = document.mimeType
+        fileInfo.uploadedAt = document.createdAt
         fileInfo.indexed = true
       } catch (error) {
         fileInfo.indexingError = error.message || "Document indexing failed"
+        try {
+          fs.unlinkSync(destinationPath)
+          fileInfo.storedName = ""
+          fileInfo.path = ""
+        } catch (cleanupError) {
+          console.error("Could not remove a local copy after document upload failed:", cleanupError)
+        }
       }
-
-      currentFiles.push(fileInfo)
-      newFiles.push(fileInfo)
     } catch (error) {
-      console.error("File save error:", error)
+      fileInfo.indexingError = error.message || "Could not save the selected file"
     }
+
+    if (fileInfo.indexed) {
+      currentFiles.push(fileInfo)
+    }
+    newFiles.push(fileInfo)
   }
 
   saveFileList(currentFiles)
@@ -136,28 +182,59 @@ ipcMain.handle("files:select", async () => {
 
 // Delete saved file
 ipcMain.handle("files:delete", async (_event, id) => {
+  if (typeof id !== "string" || !id.trim()) {
+    throw new Error("A document ID is required")
+  }
   const files = readFiles()
-
   const fileToDelete = files.find((file) => file.id === id)
+  let storedPath
+  if (fileToDelete?.path) {
+    const managedDirectory = path.resolve(FILES_DIR)
+    storedPath = path.resolve(fileToDelete.path)
+    if (path.dirname(storedPath) !== managedDirectory) {
+      throw new Error("Saved file path is outside managed storage")
+    }
+  }
 
-  if (!fileToDelete) {
-    return false
+  if (!fileToDelete || fileToDelete.indexed) {
+    const response = await fetch(`${API_BASE_URL}/api/documents/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    })
+    if (!response.ok) {
+      const responseText = await response.text()
+      let message = responseText
+      try {
+        const body = JSON.parse(responseText)
+        message = body.error || body.details || responseText
+      } catch {
+        message = responseText
+      }
+      throw new Error(message || `Document deletion failed (${response.status})`)
+    }
+  }
+
+  const updatedFiles = files.filter((file) => file.id !== id)
+  if (fileToDelete && !fileToDelete.indexed) {
+    saveFileList(updatedFiles)
+    if (storedPath && fs.existsSync(storedPath)) {
+      fs.unlinkSync(storedPath)
+    }
+    return true
   }
 
   try {
-    if (fs.existsSync(fileToDelete.path)) {
-      fs.unlinkSync(fileToDelete.path)
-    }
-
-    const updatedFiles = files.filter((file) => file.id !== id)
-
     saveFileList(updatedFiles)
-
-    return true
   } catch (error) {
-    console.error("File delete error:", error)
-    return false
+    console.error("Document was deleted but its local file list could not be updated:", error)
   }
+  if (storedPath && fs.existsSync(storedPath)) {
+    try {
+      fs.unlinkSync(storedPath)
+    } catch (error) {
+      console.error("Document was deleted but its local file could not be removed:", error)
+    }
+  }
+  return true
 })
 
 // Open saved file

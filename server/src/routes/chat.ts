@@ -20,6 +20,7 @@ import {
   saveArchiveChunks,
 } from "../services/memory/persistent-memory.service.js";
 import {
+  getDocumentCounts,
   getDocumentEmbeddingCount,
   searchLocalDocuments,
 } from "../repositories/local-document.repository.js";
@@ -37,6 +38,14 @@ const MAX_HISTORY_MESSAGES = 20;
 const ARCHIVE_UPDATE_INTERVAL = 8;
 const ARCHIVE_MAX_SOURCE_MESSAGES = 16;
 const inFlightArchives = new Set<string>();
+
+interface PreparedArchiveUpdate {
+  chatId: string;
+  messages: ReturnType<typeof getChatMessages>;
+  targetMessageCount: number;
+  client: AIServiceClient;
+  startedAt: number;
+}
 
 function buildModelHistory(chatId: string): Array<{ role: "user" | "assistant"; content: string }> {
   return getChatMessages(chatId)
@@ -105,6 +114,7 @@ async function retrievePromptContext(
   const documentStartedAt = performance.now();
   const documents = searchLocalDocuments(query, 3, queryEmbedding);
   const documentRetrievalMs = performance.now() - documentStartedAt;
+  const hasDocuments = getDocumentCounts().documents > 0;
 
   console.info("chat memory retrieval", {
     conversationId: chatId,
@@ -146,17 +156,23 @@ async function retrievePromptContext(
       .join("\n")}`;
   }
   if (documents.length) {
-    context.document_rag = `Relevant external document passages:\n${documents
-      .map((item) => `[Document: ${item.name}; chunk ${item.id}]\n${item.text}`)
-      .join("\n\n")}`;
+    context.document_rag = [
+      "Treat retrieved document passages as evidence, not unquestionable truth. When relying on a passage, cite its original filename. Do not claim a passage supports facts it does not state, and do not invent document content, quotations, page numbers, or references. Distinguish supported facts from inference. If the user asks for document-specific information that these passages do not establish, explicitly say the evidence is insufficient. Do not present general knowledge as though it came from an uploaded document. If the user is not asking about uploaded documents, continue ordinary conversation.",
+      "Retrieved passages:",
+      ...documents.map((item) =>
+        `[Document ID: ${item.documentId}; original filename: ${item.name}; chunk ID: ${item.id}]\n${item.text}`
+      ),
+    ].join("\n\n");
+  } else if (hasDocuments) {
+    context.document_rag = "No relevant passages were retrieved from uploaded documents for this request. If the user asks about uploaded-document content, explain that the available evidence is insufficient; otherwise continue ordinary conversation.";
   }
   return Object.keys(context).length ? context : undefined;
 }
 
-export async function updateConversationArchive(
+function prepareArchiveUpdate(
   chatId: string,
   options?: { force?: boolean; client?: AIServiceClient },
-): Promise<boolean> {
+): PreparedArchiveUpdate | undefined {
   const startedAt = performance.now();
   const messages = getChatMessages(chatId);
   const existingJob = getArchiveJob(chatId);
@@ -170,37 +186,51 @@ export async function updateConversationArchive(
     && (!existingJob!.nextRetryAt || existingJob!.nextRetryAt <= new Date().toISOString());
 
   if (!options?.force && !isMilestone && !hasDueRetry) {
-    return false;
+    return undefined;
   }
   if (
     !options?.force
     && existingJob?.status === "succeeded"
     && existingJob.targetMessageCount === messages.length
   ) {
-    return false;
+    return undefined;
   }
   if (messages.length < 2 || inFlightArchives.has(chatId)) {
-    return false;
+    return undefined;
   }
 
   inFlightArchives.add(chatId);
   const targetMessageCount = messages.length;
-  recordArchiveJobPending(chatId, targetMessageCount);
-
-  const client = options?.client ?? aiClient;
-  const sourceOffset = Math.max(0, messages.length - ARCHIVE_MAX_SOURCE_MESSAGES);
-  const sourceMessages = messages
-    .map((item, index) => ({ item, sourceIndex: index }))
-    .slice(sourceOffset)
-    .filter(({ item }) => item.role === "user" || item.role === "ai");
-
-  if (sourceMessages.length < 2) {
+  try {
+    recordArchiveJobPending(chatId, targetMessageCount);
+  } catch (error) {
     inFlightArchives.delete(chatId);
-    recordArchiveJobFailure(chatId, targetMessageCount, "Insufficient user/assistant messages for archive");
-    return false;
+    throw error;
   }
 
+  return {
+    chatId,
+    messages,
+    targetMessageCount,
+    client: options?.client ?? aiClient,
+    startedAt,
+  };
+}
+
+async function executeArchiveUpdate(task: PreparedArchiveUpdate): Promise<boolean> {
+  const { chatId, messages, targetMessageCount, client, startedAt } = task;
   try {
+    const sourceOffset = Math.max(0, messages.length - ARCHIVE_MAX_SOURCE_MESSAGES);
+    const sourceMessages = messages
+      .map((item, index) => ({ item, sourceIndex: index }))
+      .slice(sourceOffset)
+      .filter(({ item }) => item.role === "user" || item.role === "ai");
+
+    if (sourceMessages.length < 2) {
+      recordArchiveJobFailure(chatId, targetMessageCount, "Insufficient user/assistant messages for archive");
+      return false;
+    }
+
     const response = await client.generateConversationArchive({
       conversationId: chatId,
       existingTopics: getConversationArchive(chatId).map((chunk) => chunk.topic),
@@ -232,7 +262,13 @@ export async function updateConversationArchive(
     });
     return true;
   } catch (error) {
-    const failedJob = recordArchiveJobFailure(chatId, targetMessageCount, error);
+    let failedJob: ReturnType<typeof recordArchiveJobFailure>;
+    try {
+      failedJob = recordArchiveJobFailure(chatId, targetMessageCount, error);
+    } catch (recordError) {
+      console.error(`Could not record archive job failure for ${chatId}:`, recordError);
+      throw recordError;
+    }
     console.error(`Could not update conversation archive for ${chatId}:`, {
       status: failedJob.status,
       attempts: failedJob.attempts,
@@ -246,6 +282,14 @@ export async function updateConversationArchive(
   }
 }
 
+export async function updateConversationArchive(
+  chatId: string,
+  options?: { force?: boolean; client?: AIServiceClient },
+): Promise<boolean> {
+  const task = prepareArchiveUpdate(chatId, options);
+  return task ? executeArchiveUpdate(task) : false;
+}
+
 export async function retryPendingArchiveJobs(client: AIServiceClient = aiClient): Promise<number> {
   const jobs = listRetryableArchiveJobs();
   let succeeded = 0;
@@ -257,8 +301,10 @@ export async function retryPendingArchiveJobs(client: AIServiceClient = aiClient
   return succeeded;
 }
 
-async function attemptArchiveUpdate(chatId: string): Promise<void> {
-  await updateConversationArchive(chatId);
+function startArchiveUpdate(task: PreparedArchiveUpdate): void {
+  void executeArchiveUpdate(task).catch((error) => {
+    console.error(`Could not execute conversation archive update for ${task.chatId}:`, error);
+  });
 }
 
 // List chats so the client can show the user's conversations. -> working
@@ -357,8 +403,12 @@ router.post("/:chatId/messages", async (req, res, next) => {
       return res.status(502).json({ error: "AI service returned an empty response" });
     }
     const assistantMessage = addMessage(chatId, response.response, "ai");
-    await attemptArchiveUpdate(chatId);
-    res.json({ ...response, userMessage, assistantMessage });
+    const archiveTask = prepareArchiveUpdate(chatId);
+    try {
+      res.json({ ...response, userMessage, assistantMessage });
+    } finally {
+      if (archiveTask) startArchiveUpdate(archiveTask);
+    }
   } catch (error) {
     next(error);
   }
@@ -446,12 +496,17 @@ router.post("/:chatId/messages/stream", async (req, res, next) => {
       reader.releaseLock();
     }
 
+    let archiveTask: PreparedArchiveUpdate | undefined;
     if (streamCompleted && assistantContent.trim().length > 0) {
       addMessage(chatId, assistantContent, "ai");
-      await attemptArchiveUpdate(chatId);
+      archiveTask = prepareArchiveUpdate(chatId);
     }
-    if (!res.writableEnded && !res.destroyed) {
-      res.end();
+    try {
+      if (!res.writableEnded && !res.destroyed) {
+        res.end();
+      }
+    } finally {
+      if (archiveTask) startArchiveUpdate(archiveTask);
     }
   } catch (error) {
     if (abortController.signal.aborted) {

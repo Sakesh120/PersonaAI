@@ -19,6 +19,11 @@
 - DELETE /api/profile/:id
 - POST /api/tools/execute
 
+Document upload accepts a multipart `file` and returns the persisted document record:
+`id`, original `name`, `mimeType`, byte `size`, `createdAt`, `updatedAt`, and `chunkCount`.
+`GET /api/documents` returns the same metadata. Deleting a document by ID also removes
+its indexed chunks through SQLite's foreign-key cascade.
+
 ## Internal AI Service API (Python / FastAPI)
 
 - GET /api/health
