@@ -19,12 +19,16 @@ from app.services.ollama_client import (
     ask_ollama,
     chat_ollama,
     check_ollama,
-    count_prompt_tokens,
     embed_texts,
     stream_ollama,
 )
 from app.services.context_manager import ContextAllocation, ContextBudgetError, ContextManager, PromptTooLongError
 from app.services.runtime_config import GenerationConfig, runtime_config
+from app.services.token_estimator import (
+    ApproximateTokenEstimator,
+    default_token_estimator,
+    token_calibration_tracker,
+)
 
 logging.basicConfig(level=logging.INFO)
 
@@ -34,7 +38,9 @@ app.include_router(models_router)
 # Persisted history is owned by the Node/SQLite layer and sent on each request.
 MAX_HISTORY_MESSAGES = 20
 MAX_OVERFLOW_RETRIES = 3
-context_manager = ContextManager()
+token_calibration = token_calibration_tracker
+token_estimator = default_token_estimator
+context_manager = ContextManager(token_estimator=token_estimator)
 
 
 class Message(BaseModel):
@@ -149,6 +155,29 @@ def _next_overflow_margin(
     return current_extra_margin + step
 
 
+def _record_token_calibration(
+    model: str,
+    num_ctx: int,
+    allocation: ContextAllocation,
+    metrics: dict | None,
+    *,
+    think: bool = False,
+) -> None:
+    actual_prompt_tokens = metrics.get("prompt_tokens") if isinstance(metrics, dict) else None
+    raw_estimated_tokens = (
+        token_estimator.estimate_raw(allocation.messages, think=think)
+        if isinstance(token_estimator, ApproximateTokenEstimator)
+        else allocation.input_tokens
+    )
+    token_calibration.record(
+        model=model,
+        num_ctx=num_ctx,
+        estimated_prompt_tokens=allocation.input_tokens,
+        actual_prompt_tokens=actual_prompt_tokens,
+        raw_estimated_prompt_tokens=raw_estimated_tokens,
+    )
+
+
 def _prepare_messages(
     request: ChatRequest,
     conversation_id: str,
@@ -161,47 +190,27 @@ def _prepare_messages(
     history, messages = _build_messages(request, conversation_id)
     build_ms = (time.perf_counter() - build_started) * 1000
 
-    token_count_total_ms = 0.0
-    token_count_invocations = 0
-
-    def timed_counter(candidate: list[dict]) -> int:
-        nonlocal token_count_total_ms, token_count_invocations
-        call_started = time.perf_counter()
-        token_count_invocations += 1
-        try:
-            return count_prompt_tokens(
-                candidate,
-                model=generation_config.model,
-                num_ctx=generation_config.num_ctx,
-                think=request.think,
-                keep_alive=generation_config.keep_alive,
-            )
-        finally:
-            token_count_total_ms += (time.perf_counter() - call_started) * 1000
-
     allocation_started = time.perf_counter()
     try:
         allocation = context_manager.allocate(
             messages,
             num_ctx=generation_config.num_ctx,
             response_reserve=generation_config.num_predict,
-            token_counter=timed_counter,
+            model=generation_config.model,
+            think=request.think,
             extra_safety_margin=extra_safety_margin,
         )
     except ContextBudgetError as error:
         raise HTTPException(status_code=413, detail=str(error)) from error
-    except requests.RequestException as error:
-        raise HTTPException(
-            status_code=502,
-            detail=f"Could not validate chat context with Ollama: {error}",
-        ) from error
 
     allocation_ms = (time.perf_counter() - allocation_started) * 1000
+    calibration_factor = token_calibration.get_factor(generation_config.model)
     logging.getLogger("personaai.api").info(
         "context conversation=%s model=%s num_ctx=%d input_tokens=%d input_budget=%d usable_input_budget=%d "
         "response_reserve=%d safety_margin=%d history_dropped=%d context_lines_trimmed=%d "
-        "context_messages_removed=%d prompt_build_ms=%.2f token_count_calls=%d token_count_cache_hits=%d "
-        "token_count_overflows=%d token_count_total_ms=%.2f prompt_assembly_ms=%.2f sources=%s",
+        "context_messages_removed=%d prompt_build_ms=%.2f token_estimate_calls=%d token_count_cache_hits=%d "
+        "token_count_overflows=%d estimation_mode=local_approximate calibration_factor=%.4f "
+        "token_estimate_total_ms=%.2f prompt_assembly_ms=%.2f sources=%s",
         conversation_id,
         generation_config.model,
         generation_config.num_ctx,
@@ -214,10 +223,11 @@ def _prepare_messages(
         allocation.trimmed_optional_context_lines,
         allocation.removed_optional_context_messages,
         build_ms,
-        token_count_invocations,
+        allocation.token_count_calls,
         allocation.cache_hits,
         allocation.overflow_errors,
-        token_count_total_ms,
+        calibration_factor,
+        allocation_ms,
         allocation_ms + build_ms,
         [
             message["content"].split(":", 1)[0]
@@ -320,6 +330,15 @@ def chat(request: ChatRequest) -> ChatResponse:  # plain def: runs in a thread p
         if not answer or not answer.strip():
             raise HTTPException(status_code=502, detail="Ollama returned an empty response")
 
+        if allocation is not None:
+            _record_token_calibration(
+                gen_cfg.model,
+                gen_cfg.num_ctx,
+                allocation,
+                result.get("metrics"),
+                think=request.think,
+            )
+
         return ChatResponse(
             response=answer,
             conversationId=conversation_id,
@@ -362,6 +381,7 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                 return_allocation=True,
             )
             _history, messages, allocation = prep_result  # type: ignore[misc]
+            stream_allocation = allocation
             stream_iter = stream_ollama(
                 messages,
                 think=request.think,
@@ -373,6 +393,13 @@ async def chat_stream(request: ChatRequest) -> StreamingResponse:
                     "temperature": gen_cfg.temperature,
                     "num_predict": gen_cfg.num_predict,
                 },
+                on_metrics=lambda metrics, alloc=stream_allocation: _record_token_calibration(
+                    gen_cfg.model,
+                    gen_cfg.num_ctx,
+                    alloc,
+                    metrics,
+                    think=request.think,
+                ),
             )
             try:
                 first_chunk = await stream_iter.__anext__()

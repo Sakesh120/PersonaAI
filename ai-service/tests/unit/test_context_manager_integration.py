@@ -9,11 +9,13 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from app import main
+from app.services import ollama_client
 from app.services.runtime_config import runtime_config
+from app.services.token_estimator import TokenCalibrationTracker
 
 
 class ContextManagerIntegrationTests(unittest.TestCase):
-    def test_regular_chat_sends_managed_messages_to_ollama(self) -> None:
+    def test_regular_chat_uses_local_estimator_without_calling_ollama_preflight(self) -> None:
         request = main.ChatRequest(
             conversationId="ctx-regular",
             message="current query",
@@ -21,15 +23,17 @@ class ContextManagerIntegrationTests(unittest.TestCase):
             messages=[],
         )
 
-        def count_tokens(messages: list[dict], **_kwargs: object) -> int:
-            return 4000 if any(message["content"].startswith("Context:") for message in messages) else 10
+        def fake_estimate(messages: list[dict], **_kwargs: object) -> int:
+            return 4000 if any(message["content"].startswith("Source:") for message in messages) else 10
 
         with (
-            patch.object(main, "count_prompt_tokens", side_effect=count_tokens),
+            patch.object(ollama_client, "count_prompt_tokens", side_effect=AssertionError("preflight count forbidden")),
+            patch.object(main.token_estimator, "estimate", side_effect=fake_estimate),
+            patch.object(main, "token_calibration", TokenCalibrationTracker()),
             patch.object(
                 main,
                 "chat_ollama",
-                return_value={"content": "answer", "metrics": {}},
+                return_value={"content": "answer", "metrics": {"prompt_tokens": 12}},
             ) as chat_ollama,
         ):
             response = main.chat(request)
@@ -37,7 +41,7 @@ class ContextManagerIntegrationTests(unittest.TestCase):
         sent_messages = chat_ollama.call_args.args[0]
         self.assertEqual(response.response, "answer")
         self.assertEqual(sent_messages[-1], {"role": "user", "content": "current query"})
-        self.assertFalse(any(message["content"].startswith("Context:") for message in sent_messages))
+        self.assertFalse(any(message["content"].startswith("Source:") for message in sent_messages))
 
     def test_regular_chat_uses_generation_snapshot_when_runtime_config_changes(self) -> None:
         request = main.ChatRequest(
@@ -46,10 +50,10 @@ class ContextManagerIntegrationTests(unittest.TestCase):
             messages=[],
         )
         original = runtime_config.snapshot()
-        observed_preflight: dict[str, object] = {}
+        observed_estimate: dict[str, object] = {}
 
-        def count_tokens(_messages: list[dict], **kwargs: object) -> int:
-            observed_preflight.update(kwargs)
+        def fake_estimate(_messages: list[dict], **kwargs: object) -> int:
+            observed_estimate.update(kwargs)
             runtime_config.update(
                 model="updated-model",
                 num_ctx=2048,
@@ -61,7 +65,8 @@ class ContextManagerIntegrationTests(unittest.TestCase):
 
         try:
             with (
-                patch.object(main, "count_prompt_tokens", side_effect=count_tokens),
+                patch.object(ollama_client, "count_prompt_tokens", side_effect=AssertionError("preflight count forbidden")),
+                patch.object(main.token_estimator, "estimate", side_effect=fake_estimate),
                 patch.object(
                     main,
                     "chat_ollama",
@@ -71,10 +76,10 @@ class ContextManagerIntegrationTests(unittest.TestCase):
             ):
                 main.chat(request)
 
-            self.assertEqual(observed_preflight["model"], original.model)
-            self.assertEqual(observed_preflight["num_ctx"], original.num_ctx)
+            self.assertEqual(observed_estimate["model"], original.model)
             self.assertEqual(allocate.call_args.kwargs["num_ctx"], original.num_ctx)
             self.assertEqual(allocate.call_args.kwargs["response_reserve"], original.num_predict)
+            self.assertEqual(allocate.call_args.kwargs["model"], original.model)
             self.assertEqual(chat_ollama.call_args.kwargs["model"], original.model)
             self.assertEqual(chat_ollama.call_args.kwargs["num_ctx"], original.num_ctx)
             self.assertEqual(chat_ollama.call_args.kwargs["keep_alive"], original.keep_alive)
@@ -94,7 +99,7 @@ class ContextManagerIntegrationTests(unittest.TestCase):
                 source="test_restore",
             )
 
-    def test_streaming_chat_sends_managed_messages_to_ollama(self) -> None:
+    def test_streaming_chat_uses_local_estimator_and_records_calibration(self) -> None:
         request = main.ChatRequest(
             conversationId="ctx-stream",
             message="current query",
@@ -102,17 +107,23 @@ class ContextManagerIntegrationTests(unittest.TestCase):
             messages=[],
         )
         observed: dict[str, object] = {}
+        tracker = TokenCalibrationTracker()
 
-        def count_tokens(messages: list[dict], **_kwargs: object) -> int:
-            return 4000 if any(message["content"].startswith("Context:") for message in messages) else 10
+        def fake_estimate(messages: list[dict], **_kwargs: object) -> int:
+            return 4000 if any(message["content"].startswith("Source:") for message in messages) else 25
 
-        async def fake_stream(messages: list[dict], **_kwargs: object):
+        async def fake_stream(messages: list[dict], **kwargs: object):
             observed["messages"] = messages
             yield "answer"
+            on_metrics = kwargs.get("on_metrics")
+            if callable(on_metrics):
+                on_metrics({"prompt_tokens": 22})
 
         async def run() -> list[str]:
             with (
-                patch.object(main, "count_prompt_tokens", side_effect=count_tokens),
+                patch.object(ollama_client, "count_prompt_tokens", side_effect=AssertionError("preflight count forbidden")),
+                patch.object(main.token_estimator, "estimate", side_effect=fake_estimate),
+                patch.object(main, "token_calibration", tracker),
                 patch.object(main, "stream_ollama", new=fake_stream),
             ):
                 response = await main.chat_stream(request)
@@ -122,7 +133,31 @@ class ContextManagerIntegrationTests(unittest.TestCase):
         sent_messages = observed["messages"]
         self.assertEqual(chunks, ["answer"])
         self.assertEqual(sent_messages[-1], {"role": "user", "content": "current query"})
-        self.assertFalse(any(message["content"].startswith("Context:") for message in sent_messages))
+        self.assertFalse(any(message["content"].startswith("Source:") for message in sent_messages))
+        stats = tracker.get_stats(runtime_config.snapshot().model)
+        self.assertEqual(stats["sample_count"], 1)
+
+    def test_regular_chat_records_calibration_from_actual_prompt_tokens(self) -> None:
+        tracker = TokenCalibrationTracker()
+        request = main.ChatRequest(
+            conversationId="ctx-calibration",
+            message="Hello PersonaAI, give me a concise summary.",
+            messages=[],
+        )
+
+        with (
+            patch.object(main, "token_calibration", tracker),
+            patch.object(
+                main,
+                "chat_ollama",
+                return_value={"content": "ok", "metrics": {"prompt_tokens": 35}},
+            ),
+        ):
+            main.chat(request)
+
+        stats = tracker.get_stats(runtime_config.snapshot().model)
+        self.assertEqual(stats["sample_count"], 1)
+        self.assertEqual(stats["calibration_factor"], 1.0)
 
     def test_regular_chat_retries_after_generation_overflow_error(self) -> None:
         request = main.ChatRequest(
@@ -133,7 +168,7 @@ class ContextManagerIntegrationTests(unittest.TestCase):
         )
         attempts = {"chat": 0}
 
-        def count_tokens(messages: list[dict], **_kwargs: object) -> int:
+        def fake_estimate(messages: list[dict], **_kwargs: object) -> int:
             # Pretend it barely fits under initial margin, forcing late overflow on first send.
             return 3000 if any(m["content"].startswith("Source:") for m in messages) else 15
 
@@ -148,7 +183,8 @@ class ContextManagerIntegrationTests(unittest.TestCase):
             return {"content": "recovered answer", "metrics": {}}
 
         with (
-            patch.object(main, "count_prompt_tokens", side_effect=count_tokens),
+            patch.object(ollama_client, "count_prompt_tokens", side_effect=AssertionError("preflight count forbidden")),
+            patch.object(main.token_estimator, "estimate", side_effect=fake_estimate),
             patch.object(main, "chat_ollama", side_effect=fake_chat) as chat_mock,
         ):
             response = main.chat(request)
@@ -167,7 +203,7 @@ class ContextManagerIntegrationTests(unittest.TestCase):
         )
 
         with (
-            patch.object(main, "count_prompt_tokens", return_value=10),
+            patch.object(main.token_estimator, "estimate", return_value=10),
             patch.object(
                 main,
                 "chat_ollama",
@@ -188,7 +224,7 @@ class ContextManagerIntegrationTests(unittest.TestCase):
         )
 
         with (
-            patch.object(main, "count_prompt_tokens", return_value=10),
+            patch.object(main.token_estimator, "estimate", return_value=10),
             patch.object(
                 main,
                 "chat_ollama",
@@ -210,7 +246,7 @@ class ContextManagerIntegrationTests(unittest.TestCase):
         attempts = {"stream": 0}
         observed: dict[str, object] = {}
 
-        def count_tokens(messages: list[dict], **_kwargs: object) -> int:
+        def fake_estimate(messages: list[dict], **_kwargs: object) -> int:
             return 3000 if any(m["content"].startswith("Source:") for m in messages) else 15
 
         async def fake_stream(messages: list[dict], **_kwargs: object):
@@ -227,7 +263,8 @@ class ContextManagerIntegrationTests(unittest.TestCase):
 
         async def run() -> list[str]:
             with (
-                patch.object(main, "count_prompt_tokens", side_effect=count_tokens),
+                patch.object(ollama_client, "count_prompt_tokens", side_effect=AssertionError("preflight count forbidden")),
+                patch.object(main.token_estimator, "estimate", side_effect=fake_estimate),
                 patch.object(main, "stream_ollama", new=fake_stream),
             ):
                 response = await main.chat_stream(request)

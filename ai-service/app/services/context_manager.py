@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from app.services.token_estimator import TokenEstimator
+
 
 CONTEXT_SAFETY_MARGIN = 32
 
@@ -46,10 +48,20 @@ TokenCounter = Callable[[list[dict]], int]
 
 
 class ContextManager:
-    def __init__(self, *, safety_margin: int = CONTEXT_SAFETY_MARGIN) -> None:
+    def __init__(
+        self,
+        *,
+        safety_margin: int = CONTEXT_SAFETY_MARGIN,
+        token_estimator: TokenEstimator | None = None,
+    ) -> None:
         if safety_margin < 0:
             raise ValueError("safety_margin must not be negative")
         self._safety_margin = safety_margin
+        self._token_estimator = token_estimator
+
+    @property
+    def token_estimator(self) -> TokenEstimator | None:
+        return self._token_estimator
 
     def allocate(
         self,
@@ -57,7 +69,9 @@ class ContextManager:
         *,
         num_ctx: int,
         response_reserve: int,
-        token_counter: TokenCounter,
+        token_counter: TokenCounter | None = None,
+        model: str | None = None,
+        think: bool = False,
         extra_safety_margin: int = 0,
     ) -> ContextAllocation:
         if num_ctx <= 0:
@@ -66,6 +80,18 @@ class ContextManager:
             raise ValueError("response_reserve must not be negative")
         if extra_safety_margin < 0:
             raise ValueError("extra_safety_margin must not be negative")
+
+        if token_counter is None:
+            if self._token_estimator is None:
+                raise ValueError("Either token_counter or token_estimator must be provided")
+            estimator = self._token_estimator
+
+            def _estimate(candidate: list[dict]) -> int:
+                return estimator.estimate(candidate, model=model, think=think)
+
+            resolved_counter: TokenCounter = _estimate
+        else:
+            resolved_counter = token_counter
 
         effective_margin = self._safety_margin + extra_safety_margin
         input_budget = num_ctx - response_reserve
@@ -111,7 +137,7 @@ class ContextManager:
 
             token_count_calls += 1
             try:
-                count = token_counter(candidate)
+                count = resolved_counter(candidate)
             except PromptTooLongError as error:
                 overflow_errors += 1
                 observed = (
@@ -187,9 +213,9 @@ class ContextManager:
 
         # Additional system messages are optional context in the active chat builder.
         # Drop an overflowing message whole first (O(1)). If dropping that single message
-        # fits, jump directly to a character-proportional prefix using exact token counts
-        # (including prompt_tokens reported by Ollama overflow errors), then verify with
-        # Ollama before accepting.
+        # fits, jump directly to a character-proportional prefix using the active
+        # estimator/counter counts (including prompt_tokens reported by overflow errors),
+        # then verify with the counter before accepting.
         for context_index in range(len(optional_context) - 1, -1, -1):
             context_message = optional_context[context_index]
             original_content = context_message["content"]

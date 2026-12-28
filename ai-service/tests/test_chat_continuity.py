@@ -79,7 +79,7 @@ class ChatContinuityTests(unittest.TestCase):
 
     def test_build_messages_does_not_keep_process_local_history(self) -> None:
         with (
-            patch.object(main, "count_prompt_tokens", return_value=10),
+            patch.object(ollama_client, "count_prompt_tokens", side_effect=AssertionError("preflight count forbidden")),
             patch.object(
                 main,
                 "chat_ollama",
@@ -251,7 +251,7 @@ class ChatContinuityTests(unittest.TestCase):
 
     def test_chat_rejects_empty_ollama_response(self) -> None:
         with (
-            patch.object(main, "count_prompt_tokens", return_value=10),
+            patch.object(ollama_client, "count_prompt_tokens", side_effect=AssertionError("preflight count forbidden")),
             patch.object(
                 main,
                 "chat_ollama",

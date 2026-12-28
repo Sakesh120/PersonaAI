@@ -5,7 +5,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -203,7 +203,11 @@ def count_prompt_tokens(
     think: bool = False,
     keep_alive: str | None = None,
 ) -> int:
-    """Count a chat prompt with the configured Ollama model and its own tokenizer."""
+    """Count a chat prompt using Ollama's own tokenizer via a 1-token preflight call.
+
+    Retained strictly for offline testing, diagnostics, and estimator comparison.
+    The normal chat path uses the local ApproximateTokenEstimator instead.
+    """
     cfg = runtime_config.snapshot()
     response = requests.post(
         OLLAMA_CHAT_URL,
@@ -372,6 +376,7 @@ async def stream_ollama(
     num_ctx: int | None = None,
     keep_alive: str | None = None,
     truncate: bool | None = None,
+    on_metrics: Callable[[dict], None] | None = None,
 ) -> AsyncIterator[str]:
     cfg = runtime_config.snapshot()
     resolved_model = model or cfg.model
@@ -418,7 +423,13 @@ async def stream_ollama(
 
                 if data.get("done"):
                     saw_done = True
-                    logger.info("ollama stream model=%s num_ctx=%s metrics=%s", resolved_model, resolved_options.get("num_ctx"), _extract_metrics(data, 0))
+                    metrics = _extract_metrics(data, 0)
+                    logger.info("ollama stream model=%s num_ctx=%s metrics=%s", resolved_model, resolved_options.get("num_ctx"), metrics)
+                    if on_metrics is not None:
+                        try:
+                            on_metrics(metrics)
+                        except Exception:
+                            logger.exception("on_metrics callback failed for stream model=%s", resolved_model)
 
             if not saw_done:
                 raise RuntimeError("Ollama stream ended before completion")
