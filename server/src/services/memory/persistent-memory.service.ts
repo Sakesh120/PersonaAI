@@ -219,7 +219,7 @@ export function learnExplicitPreference(message: string, sourceMessageId: string
   });
 }
 
-export function retrieveRelevantProfile(query: string, limit = 5) {
+export function retrieveRelevantProfileScored(query: string, limit = 5) {
   const terms = tokenize(query);
   const all = listUserProfile();
   if (!terms.length) return [];
@@ -232,8 +232,12 @@ export function retrieveRelevantProfile(query: string, limit = 5) {
     }))
     .filter((entry) => entry.score > 0)
     .sort((a, b) => b.score - a.score || b.item.updatedAt.localeCompare(a.item.updatedAt))
-    .slice(0, limit)
-    .map(({ item }) => item);
+    .slice(0, Math.max(1, Math.min(limit, 20)))
+    .map(({ item, score }) => ({ ...item, relevance: score }));
+}
+
+export function retrieveRelevantProfile(query: string, limit = 5) {
+  return retrieveRelevantProfileScored(query, limit).map(({ relevance: _relevance, ...item }) => item);
 }
 
 export function saveArchiveChunks(

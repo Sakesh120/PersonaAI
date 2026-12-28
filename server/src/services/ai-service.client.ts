@@ -1,8 +1,30 @@
+export type ContextCandidateSourceType =
+  | "conversation_history"
+  | "conversation_archive"
+  | "document_rag"
+  | "user_profile"
+  | "system_notice";
+
+export interface ContextCandidate {
+  id: string;
+  sourceType: ContextCandidateSourceType;
+  content: string;
+  sourceId?: string;
+  sourceName?: string;
+  retrievalScore?: number;
+  semanticSimilarity?: number;
+  role?: "user" | "assistant" | "system";
+  timestamp?: string;
+  position?: number;
+  metadata?: Record<string, unknown>;
+}
+
 type ChatRequest = {
   message: string;
   conversationId?: string;
   context?: Record<string, string>;
   messages?: Array<{ role: "user" | "assistant"; content: string }>;
+  candidates?: ContextCandidate[];
 };
 
 type ArchiveRequest = {

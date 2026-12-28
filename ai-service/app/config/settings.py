@@ -53,5 +53,10 @@ class Settings:
         os.getenv("OLLAMA_ARCHIVE_TIMEOUT", "300")
     )
 
+    smart_context_enabled: bool = os.getenv(
+        "SMART_CONTEXT_ENABLED",
+        "true"
+    ).strip().lower() not in {"0", "false", "no", "off"}
+
 
 settings = Settings()

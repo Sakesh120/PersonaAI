@@ -20,9 +20,11 @@ interface DocumentRow {
 interface DocumentChunkRow {
   id: string;
   document_id: string;
+  chunk_index: number;
   name: string;
   text: string;
   embedding_json: string | null;
+  created_at: string;
 }
 
 function documentRecord(row: DocumentRow) {
@@ -123,7 +125,7 @@ export function searchLocalDocuments(query: string, limit = 5, queryEmbedding?: 
   const terms = tokenize(query);
   if (!terms.length) return [];
   const rows = database.prepare(`
-    SELECT c.id, c.document_id, d.name, c.text, c.embedding_json
+    SELECT c.id, c.document_id, c.chunk_index, d.name, c.text, c.embedding_json, c.created_at
     FROM document_chunks c
     JOIN documents d ON d.id = c.document_id
   `).all() as DocumentChunkRow[];
@@ -146,8 +148,10 @@ export function searchLocalDocuments(query: string, limit = 5, queryEmbedding?: 
       return {
         id: row.id,
         documentId: row.document_id,
+        chunkIndex: row.chunk_index,
         name: row.name,
         text: row.text,
+        createdAt: row.created_at,
         keywordScore,
         semanticSimilarity,
         score: keywordScore + semanticSimilarity * 3,

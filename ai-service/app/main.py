@@ -24,6 +24,7 @@ from app.services.ollama_client import (
 )
 from app.services.context_manager import ContextAllocation, ContextBudgetError, ContextManager, PromptTooLongError
 from app.services.runtime_config import GenerationConfig, runtime_config
+from app.services.smart_context_selector import SelectionDiagnostics, SmartContextSelector, smart_context_selector
 from app.services.token_estimator import (
     ApproximateTokenEstimator,
     default_token_estimator,
@@ -63,7 +64,9 @@ class ChatRequest(BaseModel):
     conversationId: str | None = "default"
     context: dict | None = None
     messages: list[Message] | None = None  # optional history sent by the caller
+    candidates: list[dict] | None = None   # optional unified candidate pool with provenance/scores
     think: bool = False                    # temporary switch for testing Fast vs Think
+    useSmartContext: bool | None = None    # optional per-request override for validation/comparison
 
 
 class ArchiveMessage(Message):
@@ -89,56 +92,42 @@ class ChatResponse(BaseModel):
     metrics: dict | None = None
 
 
-def _build_messages(request: ChatRequest, conversation_id: str) -> tuple[list[dict], list[dict]]:
-    if request.messages is not None:
-        history = [m.model_dump() for m in request.messages]
-    else:
-        history = []
+def _build_messages(
+    request: ChatRequest,
+    conversation_id: str,
+) -> tuple[list[dict], list[dict], SelectionDiagnostics]:
+    legacy_history = [m.model_dump() for m in request.messages] if request.messages is not None else []
+    use_smart_context = (
+        settings.smart_context_enabled
+        if request.useSmartContext is None
+        else request.useSmartContext
+    )
 
-    history = [
-        message
-        for message in history
-        if isinstance(message, dict)
-        and "role" in message
-        and isinstance(message.get("content"), str)
-        and message["content"].strip()
+    selection = smart_context_selector.select(
+        query=request.message,
+        system_prompt=SYSTEM_PROMPT,
+        raw_candidates=request.candidates,
+        legacy_history=legacy_history,
+        legacy_context=request.context,
+        token_estimator=token_estimator,
+        enabled_override=use_smart_context,
+    )
+    selected_history = [
+        {"role": item.role if item.role in {"user", "assistant"} else "user", "content": item.content}
+        for item in selection.selected_candidates
+        if item.source_type == "conversation_history"
     ]
-
-    # Guard against duplicating the current user message if a caller already included it.
-    deduped_tail = False
-    if (
-        history
-        and history[-1]["role"] == "user"
-        and history[-1]["content"].strip() == request.message.strip()
-    ):
-        history = history[:-1]
-        deduped_tail = True
-
-    history = history[-MAX_HISTORY_MESSAGES:]
-
-    messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
-
-    if request.context:
-        for key, value in request.context.items():
-            if value is not None and str(value).strip():
-                messages.append({
-                    "role": "system",
-                    "content": f"{key.replace('_', ' ').title()}:\n{value}",
-                })
-
-    messages.extend(history)
-    messages.append({"role": "user", "content": request.message})
 
     logger = logging.getLogger("personaai.api")
     logger.info(
-        "conversation=%s history_from_caller=%s history_count=%d deduped_tail=%s",
+        "conversation=%s history_from_caller=%s history_count=%d smart_context=%s",
         conversation_id,
         request.messages is not None,
-        len(history),
-        deduped_tail,
+        len(selected_history),
+        json.dumps(selection.diagnostics.to_log_dict(), separators=(",", ":")),
     )
 
-    return history, messages
+    return selected_history, selection.messages, selection.diagnostics
 
 
 def _next_overflow_margin(
@@ -187,7 +176,7 @@ def _prepare_messages(
     return_allocation: bool = False,
 ) -> tuple[list[dict], list[dict]] | tuple[list[dict], list[dict], ContextAllocation]:
     build_started = time.perf_counter()
-    history, messages = _build_messages(request, conversation_id)
+    history, messages, selection_diagnostics = _build_messages(request, conversation_id)
     build_ms = (time.perf_counter() - build_started) * 1000
 
     allocation_started = time.perf_counter()
@@ -208,7 +197,9 @@ def _prepare_messages(
     logging.getLogger("personaai.api").info(
         "context conversation=%s model=%s num_ctx=%d input_tokens=%d input_budget=%d usable_input_budget=%d "
         "response_reserve=%d safety_margin=%d history_dropped=%d context_lines_trimmed=%d "
-        "context_messages_removed=%d prompt_build_ms=%.2f token_estimate_calls=%d token_count_cache_hits=%d "
+        "context_messages_removed=%d prompt_build_ms=%.2f selection_ms=%.2f selector_enabled=%s "
+        "selector_selected=%d selector_rejected_irrelevant=%d selector_duplicates_removed=%d "
+        "selector_trimmed=%d token_estimate_calls=%d token_count_cache_hits=%d "
         "token_count_overflows=%d estimation_mode=local_approximate calibration_factor=%.4f "
         "token_estimate_total_ms=%.2f prompt_assembly_ms=%.2f sources=%s",
         conversation_id,
@@ -223,6 +214,12 @@ def _prepare_messages(
         allocation.trimmed_optional_context_lines,
         allocation.removed_optional_context_messages,
         build_ms,
+        selection_diagnostics.selection_ms,
+        selection_diagnostics.enabled,
+        selection_diagnostics.selected_count,
+        selection_diagnostics.rejected_irrelevant_count,
+        selection_diagnostics.duplicates_removed_count,
+        selection_diagnostics.trimmed_count,
         allocation.token_count_calls,
         allocation.cache_hits,
         allocation.overflow_errors,

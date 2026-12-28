@@ -12,6 +12,19 @@ interface RecordedRequest {
     context?: Record<string, string>;
     texts?: string[];
     messages?: Array<{ role: string; content: string; sourceIndex?: number }>;
+    candidates?: Array<{
+      id: string;
+      sourceType: string;
+      content: string;
+      sourceId?: string;
+      sourceName?: string;
+      retrievalScore?: number;
+      semanticSimilarity?: number;
+      role?: string;
+      timestamp?: string;
+      position?: number;
+      metadata?: Record<string, unknown>;
+    }>;
   };
 }
 
@@ -229,7 +242,7 @@ describe("chat continuity API", () => {
     expect(await secondRes.text()).toBe("Hello world!");
 
     expect(recordedRequests).toHaveLength(2);
-    expect(recordedRequests[1].body).toEqual({
+    expect(recordedRequests[1].body).toMatchObject({
       message: "What is my favorite color?",
       conversationId: "conv-1",
       messages: [
@@ -237,6 +250,24 @@ describe("chat continuity API", () => {
         { role: "assistant", content: "Hello world!" },
       ],
     });
+    expect(recordedRequests[1].body.candidates).toEqual([
+      expect.objectContaining({
+        sourceType: "conversation_history",
+        role: "user",
+        content: "My favorite color is teal.",
+        position: 0,
+        sourceId: "conv-1",
+        timestamp: expect.any(String),
+      }),
+      expect.objectContaining({
+        sourceType: "conversation_history",
+        role: "assistant",
+        content: "Hello world!",
+        position: 1,
+        sourceId: "conv-1",
+        timestamp: expect.any(String),
+      }),
+    ]);
 
     const messagesRes = await fetch(`${apiUrl}/api/chats/conv-1/messages`);
     const messages = (await messagesRes.json()) as Array<{ role: string; content: string }>;
@@ -312,6 +343,10 @@ describe("chat continuity API", () => {
     expect(recordedRequests[0].body.context?.document_rag).toContain("Document ID: doc-react");
     expect(recordedRequests[0].body.context?.document_rag).toContain("chunk ID: doc-chunk-react");
     expect(recordedRequests[0].body.context?.document_rag).toContain("evidence is insufficient");
+    const sentCandidates = recordedRequests[0].body.candidates ?? [];
+    expect(sentCandidates.some((c) => c.sourceType === "user_profile" && typeof c.retrievalScore === "number")).toBe(true);
+    expect(sentCandidates.some((c) => c.sourceType === "conversation_archive" && c.sourceId === "conv-sources" && c.position === 0)).toBe(true);
+    expect(sentCandidates.some((c) => c.sourceType === "document_rag" && c.sourceId === "doc-react" && c.sourceName === "react-guide.txt" && c.position === 0)).toBe(true);
   });
 
   it("tells the model when uploaded documents have no relevant retrieved passages", async () => {

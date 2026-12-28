@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
-import { AIServiceClient } from "../services/ai-service.client.js";
+import { AIServiceClient, type ContextCandidate } from "../services/ai-service.client.js";
 import { env } from "../config/env.js";
 import {
   addMessage,
@@ -16,7 +16,7 @@ import {
   getMemoryCounts,
   learnExplicitPreference,
   retrieveConversationMemories,
-  retrieveRelevantProfile,
+  retrieveRelevantProfileScored,
   saveArchiveChunks,
 } from "../services/memory/persistent-memory.service.js";
 import {
@@ -35,6 +35,9 @@ import {
 export const router = express.Router();
 const aiClient = new AIServiceClient(env.aiServiceUrl);
 const MAX_HISTORY_MESSAGES = 20;
+const PROFILE_CANDIDATE_LIMIT = 8;
+const ARCHIVE_CANDIDATE_LIMIT = 8;
+const DOCUMENT_CANDIDATE_LIMIT = 8;
 const ARCHIVE_UPDATE_INTERVAL = 8;
 const ARCHIVE_MAX_SOURCE_MESSAGES = 16;
 const inFlightArchives = new Set<string>();
@@ -47,18 +50,46 @@ interface PreparedArchiveUpdate {
   startedAt: number;
 }
 
-function buildModelHistory(chatId: string): Array<{ role: "user" | "assistant"; content: string }> {
-  return getChatMessages(chatId)
+interface ModelHistoryBundle {
+  messages: Array<{ role: "user" | "assistant"; content: string }>;
+  candidates: ContextCandidate[];
+}
+
+function buildModelHistoryBundle(chatId: string): ModelHistoryBundle {
+  const filtered = getChatMessages(chatId)
+    .map((chatMessage, index) => ({ chatMessage, index }))
     .filter(
-      (chatMessage) =>
+      ({ chatMessage }) =>
         (chatMessage.role === "user" || chatMessage.role === "ai") &&
         chatMessage.content.trim().length > 0
     )
-    .slice(-MAX_HISTORY_MESSAGES)
-    .map((chatMessage) => ({
-      role: chatMessage.role === "ai" ? "assistant" as const : "user" as const,
-      content: chatMessage.content
-    }));
+    .slice(-MAX_HISTORY_MESSAGES);
+
+  const messages = filtered.map(({ chatMessage }) => ({
+    role: chatMessage.role === "ai" ? "assistant" as const : "user" as const,
+    content: chatMessage.content
+  }));
+
+  const candidates: ContextCandidate[] = filtered.map(({ chatMessage, index }) => ({
+    id: `history:${chatMessage.id}`,
+    sourceType: "conversation_history",
+    content: chatMessage.content,
+    sourceId: chatId,
+    role: chatMessage.role === "ai" ? "assistant" : "user",
+    timestamp: chatMessage.created_at,
+    position: index,
+    metadata: {
+      messageId: chatMessage.id,
+      conversationId: chatId,
+      messageIndex: index,
+    },
+  }));
+
+  return { messages, candidates };
+}
+
+function buildModelHistory(chatId: string): Array<{ role: "user" | "assistant"; content: string }> {
+  return buildModelHistoryBundle(chatId).messages;
 }
 
 function maybeSetInitialTitle(chatId: string, message: string, hadHistory: boolean): void {
@@ -79,12 +110,13 @@ function buildRetrievalQuery(chatId: string, message: string): string {
 async function retrievePromptContext(
   chatId: string,
   message: string,
-): Promise<Record<string, string> | undefined> {
+  historyCandidates: ContextCandidate[] = [],
+): Promise<{ context?: Record<string, string>; candidates?: ContextCandidate[] }> {
   const totalStartedAt = performance.now();
   const query = buildRetrievalQuery(chatId, message);
 
   const profileStartedAt = performance.now();
-  const profile = retrieveRelevantProfile(query);
+  const profile = retrieveRelevantProfileScored(query, PROFILE_CANDIDATE_LIMIT);
   const profileMs = performance.now() - profileStartedAt;
 
   const embedCheckStartedAt = performance.now();
@@ -108,11 +140,11 @@ async function retrievePromptContext(
   }
 
   const archiveStartedAt = performance.now();
-  const memories = retrieveConversationMemories(query, 5, queryEmbedding);
+  const memories = retrieveConversationMemories(query, ARCHIVE_CANDIDATE_LIMIT, queryEmbedding);
   const archiveRetrievalMs = performance.now() - archiveStartedAt;
 
   const documentStartedAt = performance.now();
-  const documents = searchLocalDocuments(query, 3, queryEmbedding);
+  const documents = searchLocalDocuments(query, DOCUMENT_CANDIDATE_LIMIT, queryEmbedding);
   const documentRetrievalMs = performance.now() - documentStartedAt;
   const hasDocuments = getDocumentCounts().documents > 0;
 
@@ -125,35 +157,85 @@ async function retrievePromptContext(
     embeddingMs: Number(embeddingMs.toFixed(2)),
     archiveRetrievalMs: Number(archiveRetrievalMs.toFixed(2)),
     documentRetrievalMs: Number(documentRetrievalMs.toFixed(2)),
+    historyCandidates: historyCandidates.length,
     profileRecords: profile.length,
     archiveChunks: memories.length,
     documentChunks: documents.length,
     semanticQuery: Boolean(queryEmbedding),
   });
   const context: Record<string, string> = {};
+  const candidates: ContextCandidate[] = [...historyCandidates];
 
   if (profile.length) {
     context.user_profile = `Relevant user profile:\n${profile
       .map((item) => `- ${item.category}: ${item.value}`)
       .join("\n")}`;
+    for (const item of profile) {
+      candidates.push({
+        id: `profile:${item.id}`,
+        sourceType: "user_profile",
+        content: `- ${item.category}: ${item.value}`,
+        sourceId: item.id,
+        sourceName: item.category,
+        retrievalScore: item.relevance,
+        timestamp: item.updatedAt,
+        metadata: {
+          category: item.category,
+          key: item.key,
+          value: item.value,
+          confidence: item.confidence,
+          evidence: item.evidence,
+          sourceMessageId: item.sourceMessageId,
+        },
+      });
+    }
   }
   if (memories.length) {
-    context.conversation_memory = `Relevant historical conversation knowledge:\n${memories
-      .map((item) => {
-        const detail = [
-          `Topic: ${item.topic}`,
-          `Status: ${item.status}`,
-          item.summary,
-          ...item.importantFacts.map((fact) => `Fact: ${fact}`),
-          ...item.decisions.map((decision, index) =>
-            `Decision: ${decision}${item.reasoning[index] ? ` (Reason: ${item.reasoning[index]})` : ""}`
-          ),
-          ...item.constraints.map((constraint) => `Constraint: ${constraint}`),
-          `Provenance: conversation ${item.provenance.conversationId}, messages ${item.provenance.sourceStartIndex}-${item.provenance.sourceEndIndex}`,
-        ];
-        return `- ${detail.join("\n  ")}`;
-      })
+    const formattedMemories = memories.map((item) => {
+      const detail = [
+        `Topic: ${item.topic}`,
+        `Status: ${item.status}`,
+        item.summary,
+        ...item.importantFacts.map((fact) => `Fact: ${fact}`),
+        ...item.decisions.map((decision, index) =>
+          `Decision: ${decision}${item.reasoning[index] ? ` (Reason: ${item.reasoning[index]})` : ""}`
+        ),
+        ...item.constraints.map((constraint) => `Constraint: ${constraint}`),
+        `Provenance: conversation ${item.provenance.conversationId}, messages ${item.provenance.sourceStartIndex}-${item.provenance.sourceEndIndex}`,
+      ];
+      return { item, formatted: `- ${detail.join("\n  ")}` };
+    });
+    context.conversation_memory = `Relevant historical conversation knowledge:\n${formattedMemories
+      .map((entry) => entry.formatted)
       .join("\n")}`;
+    for (const { item, formatted } of formattedMemories) {
+      candidates.push({
+        id: `archive:${item.id}`,
+        sourceType: "conversation_archive",
+        content: formatted,
+        sourceId: item.provenance.conversationId,
+        sourceName: item.topic,
+        retrievalScore: item.relevance,
+        semanticSimilarity: item.semanticSimilarity,
+        timestamp: item.updatedAt,
+        position: item.provenance.sourceStartIndex,
+        metadata: {
+          archiveId: item.id,
+          topic: item.topic,
+          status: item.status,
+          revision: item.revision,
+          summary: item.summary,
+          importantFacts: item.importantFacts,
+          decisions: item.decisions,
+          reasoning: item.reasoning,
+          constraints: item.constraints,
+          unresolvedQuestions: item.unresolvedQuestions,
+          provenance: item.provenance,
+          createdAt: item.createdAt,
+          updatedAt: item.updatedAt,
+        },
+      });
+    }
   }
   if (documents.length) {
     context.document_rag = [
@@ -163,10 +245,43 @@ async function retrievePromptContext(
         `[Document ID: ${item.documentId}; original filename: ${item.name}; chunk ID: ${item.id}]\n${item.text}`
       ),
     ].join("\n\n");
+    for (const item of documents) {
+      candidates.push({
+        id: `document:${item.id}`,
+        sourceType: "document_rag",
+        content: item.text,
+        sourceId: item.documentId,
+        sourceName: item.name,
+        retrievalScore: item.score,
+        semanticSimilarity: item.semanticSimilarity,
+        timestamp: item.createdAt,
+        position: item.chunkIndex,
+        metadata: {
+          documentId: item.documentId,
+          name: item.name,
+          chunkId: item.id,
+          chunkIndex: item.chunkIndex,
+        },
+      });
+    }
   } else if (hasDocuments) {
-    context.document_rag = "No relevant passages were retrieved from uploaded documents for this request. If the user asks about uploaded-document content, explain that the available evidence is insufficient; otherwise continue ordinary conversation.";
+    const notice = "No relevant passages were retrieved from uploaded documents for this request. If the user asks about uploaded-document content, explain that the available evidence is insufficient; otherwise continue ordinary conversation.";
+    context.document_rag = notice;
+    candidates.push({
+      id: "notice:no-document-evidence",
+      sourceType: "system_notice",
+      content: notice,
+      sourceName: "document_rag",
+      role: "system",
+      metadata: {
+        contextKey: "document_rag",
+      },
+    });
   }
-  return Object.keys(context).length ? context : undefined;
+  return {
+    context: Object.keys(context).length ? context : undefined,
+    candidates: candidates.length ? candidates : undefined,
+  };
 }
 
 function prepareArchiveUpdate(
@@ -389,15 +504,18 @@ router.post("/:chatId/messages", async (req, res, next) => {
     }
 
     // Load persisted prior history BEFORE saving the new user message so it is never duplicated.
-    const history = buildModelHistory(chatId);
+    const historyBundle = buildModelHistoryBundle(chatId);
+    const history = historyBundle.messages;
     maybeSetInitialTitle(chatId, message, history.length > 0);
     const userMessage = addMessage(chatId, message, "user");
     learnExplicitPreference(message, userMessage.id);
+    const retrieval = await retrievePromptContext(chatId, message, historyBundle.candidates);
     const response = await aiClient.chat({
       message,
       conversationId: chatId,
       messages: history,
-      context: await retrievePromptContext(chatId, message),
+      ...(retrieval.context ? { context: retrieval.context } : {}),
+      ...(retrieval.candidates ? { candidates: retrieval.candidates } : {}),
     });
     if (!response.response || !response.response.trim()) {
       return res.status(502).json({ error: "AI service returned an empty response" });
@@ -432,16 +550,19 @@ router.post("/:chatId/messages/stream", async (req, res, next) => {
     }
 
     // Load persisted prior history BEFORE saving the new user message so it is never duplicated.
-    const history = buildModelHistory(chatId);
+    const historyBundle = buildModelHistoryBundle(chatId);
+    const history = historyBundle.messages;
     maybeSetInitialTitle(chatId, message, history.length > 0);
     const userMessage = addMessage(chatId, message, "user");
     learnExplicitPreference(message, userMessage.id);
+    const retrieval = await retrievePromptContext(chatId, message, historyBundle.candidates);
     const upstream = await aiClient.streamChat(
       {
         message,
         conversationId: chatId,
         messages: history,
-        context: await retrievePromptContext(chatId, message),
+        ...(retrieval.context ? { context: retrieval.context } : {}),
+        ...(retrieval.candidates ? { candidates: retrieval.candidates } : {}),
       },
       abortController.signal
     );
