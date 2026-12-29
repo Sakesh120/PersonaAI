@@ -349,6 +349,91 @@ describe("chat continuity API", () => {
     expect(sentCandidates.some((c) => c.sourceType === "document_rag" && c.sourceId === "doc-react" && c.sourceName === "react-guide.txt" && c.position === 0)).toBe(true);
   });
 
+  it("routes explicit historical questions and bounded contextual follow-ups to the archive", async () => {
+    const { decideRetrieval } = await import("./chat.js");
+    const explicitQuestions = [
+      "What do you remember from our last conversation?",
+      "What did we discuss yesterday?",
+      "Can you recall what we decided?",
+      "Remind me what we talked about before.",
+      "What approach did we previously consider?",
+      "What was that idea we discussed earlier?",
+    ];
+    for (const question of explicitQuestions) {
+      expect(decideRetrieval(question).sources.has("archive")).toBe(true);
+    }
+
+    const historicalHistory = [
+      { role: "user" as const, content: "What do you remember from our last conversation?" },
+      { role: "assistant" as const, content: "We discussed your learning approach." },
+    ];
+    expect(decideRetrieval(historicalHistory[0].content).sources.has("archive")).toBe(true);
+    expect(decideRetrieval("Do you remember the learning strategy?", historicalHistory).sources.has("archive")).toBe(true);
+  });
+
+  it("does not inherit archive intent for unrelated questions or ordinary questions", async () => {
+    const { decideRetrieval } = await import("./chat.js");
+    const historicalHistory = [
+      { role: "user" as const, content: "What do you remember from our last conversation?" },
+      { role: "assistant" as const, content: "We discussed your learning approach." },
+      { role: "user" as const, content: "Do you remember the learning strategy?" },
+      { role: "assistant" as const, content: "The strategy focused on spaced repetition." },
+    ];
+    expect(decideRetrieval("What is the difference between RAM and ROM?", historicalHistory).sources.has("archive")).toBe(false);
+    expect(decideRetrieval("Hi, good evening.", historicalHistory).sources.has("archive")).toBe(false);
+    expect(decideRetrieval("What is a hash table?", historicalHistory).reason).toBe("general-knowledge-question");
+    expect(decideRetrieval("Explain binary search.", historicalHistory).reason).toBe("general-knowledge-question");
+  });
+
+  it("retrieves archive knowledge across conversations for a contextual follow-up", async () => {
+    const now = new Date().toISOString();
+    const insertChat = database.prepare(
+      "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)"
+    );
+    insertChat.run("conv-current", "Current", now, now);
+    insertChat.run("conv-other", "Other", now, now);
+    const insertMessage = database.prepare(
+      "INSERT INTO messages (id, content, role, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)"
+    );
+    insertMessage.run("current-explicit", "What do you remember from our last conversation?", "user", "conv-current", now);
+    insertMessage.run("current-assistant", "We discussed your learning approach.", "ai", "conv-current", now);
+    insertMessage.run("other-user", "I used a spaced repetition learning strategy.", "user", "conv-other", now);
+    insertMessage.run("other-ai", "That strategy is useful for retention.", "ai", "conv-other", now);
+    database.prepare(`
+      INSERT INTO conversation_archive (
+        id, conversation_id, topic, topic_key, summary, important_facts, decisions,
+        reasoning, constraints, unresolved_questions, source_start_message_id,
+        source_end_message_id, source_start_index, source_end_index, revision,
+        created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run("archive-learning", "conv-other", "Learning strategy", "learning strategy",
+      "The earlier conversation covered a spaced repetition learning strategy.",
+      JSON.stringify(["Use spaced repetition for learning."]), JSON.stringify([]),
+      JSON.stringify([]), JSON.stringify([]), JSON.stringify([]),
+      "other-user", "other-ai", 0, 1, 1, now, now);
+    database.prepare(`
+      INSERT INTO memory_index (
+        id, archive_chunk_id, conversation_id, topic, topic_key, description, keywords,
+        status, embedding_json, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+    `).run("index-learning", "archive-learning", "conv-other", "Learning strategy",
+      "learning strategy", "Spaced repetition learning strategy",
+      JSON.stringify(["learning", "strategy", "spaced", "repetition"]),
+      "current", now, now);
+
+    const response = await fetch(`${apiUrl}/api/chats/conv-current/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Do you remember the learning strategy?" }),
+    });
+    expect(response.status).toBe(200);
+    const archiveCandidate = recordedRequests[0].body.candidates?.find(
+      (candidate) => candidate.sourceType === "conversation_archive"
+    );
+    expect(archiveCandidate?.sourceId).toBe("conv-other");
+    expect(archiveCandidate?.sourceId).not.toBe("conv-current");
+  });
+
   it("tells the model when uploaded documents have no relevant retrieved passages", async () => {
     const now = new Date().toISOString();
     database.prepare(`

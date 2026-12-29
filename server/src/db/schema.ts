@@ -151,6 +151,15 @@ export const migrations: readonly SchemaMigration[] = [
         ADD COLUMN size INTEGER NOT NULL DEFAULT 0 CHECK (size >= 0);
     `,
   },
+  {
+    version: 5,
+    name: "document_conversation_scope",
+    sql: `
+      ALTER TABLE documents ADD COLUMN conversation_id TEXT;
+      CREATE INDEX IF NOT EXISTS idx_documents_conversation
+        ON documents (conversation_id);
+    `,
+  },
 ];
 
 export const schema = migrations.map((migration) => migration.sql).join("\n");

@@ -12,6 +12,7 @@ interface DocumentRow {
   name: string;
   mime_type: string;
   size: number;
+  conversation_id: string | null;
   created_at: string;
   updated_at: string;
   chunk_count: number;
@@ -44,6 +45,7 @@ export function createLocalDocument(
   mimeType: string,
   chunks: DocumentChunkInput[],
   size = 0,
+  conversationId?: string,
 ) {
   if (!name.trim() || !mimeType.trim() || !chunks.length || !Number.isSafeInteger(size) || size < 0) {
     throw new Error("Document name, media type, size, and at least one text chunk are required");
@@ -60,9 +62,9 @@ export function createLocalDocument(
   const now = new Date().toISOString();
   const save = database.transaction(() => {
     database.prepare(`
-      INSERT INTO documents (id, name, mime_type, size, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(id, name.trim(), mimeType, size, now, now);
+      INSERT INTO documents (id, name, mime_type, size, conversation_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, name.trim(), mimeType, size, conversationId?.trim() || null, now, now);
     const insertChunk = database.prepare(`
       INSERT INTO document_chunks (id, document_id, chunk_index, text, embedding_json, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -121,14 +123,20 @@ export function getDocumentCounts() {
   return { documents: documents.count, documentChunks: chunks.count, embeddedDocumentChunks: embeddings };
 }
 
-export function searchLocalDocuments(query: string, limit = 5, queryEmbedding?: number[]) {
+export function searchLocalDocuments(
+  query: string,
+  limit = 5,
+  queryEmbedding?: number[],
+  conversationId?: string,
+) {
   const terms = tokenize(query);
   if (!terms.length) return [];
   const rows = database.prepare(`
     SELECT c.id, c.document_id, c.chunk_index, d.name, c.text, c.embedding_json, c.created_at
     FROM document_chunks c
     JOIN documents d ON d.id = c.document_id
-  `).all() as DocumentChunkRow[];
+    WHERE ? IS NULL OR d.conversation_id IS NULL OR d.conversation_id = ?
+  `).all(conversationId ?? null, conversationId ?? null) as DocumentChunkRow[];
 
   return rows
     .map((row) => {

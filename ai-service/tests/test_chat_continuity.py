@@ -58,7 +58,7 @@ class ChatContinuityTests(unittest.TestCase):
             ],
         )
 
-        history, messages = main._build_messages(request, "conv-1")
+        history, messages, diagnostics = main._build_messages(request, "conv-1")
 
         self.assertEqual(
             history,
@@ -76,6 +76,8 @@ class ChatContinuityTests(unittest.TestCase):
                 {"role": "user", "content": "What is my name?"},
             ],
         )
+        self.assertIsInstance(diagnostics, main.SelectionDiagnostics)
+        self.assertTrue(diagnostics.enabled)
 
     def test_build_messages_does_not_keep_process_local_history(self) -> None:
         with (
@@ -98,12 +100,16 @@ class ChatContinuityTests(unittest.TestCase):
             conversationId="conv-ephemeral",
             message="Who am I?",
         )
-        history, messages = main._build_messages(request_without_history, "conv-ephemeral")
+        history, messages, diagnostics = main._build_messages(
+            request_without_history,
+            "conv-ephemeral",
+        )
         self.assertEqual(history, [])
         self.assertEqual(
             messages[1:],
             [{"role": "user", "content": "Who am I?"}],
         )
+        self.assertIsInstance(diagnostics, main.SelectionDiagnostics)
 
     def test_build_messages_dedupes_trailing_current_user_message(self) -> None:
         request = main.ChatRequest(
@@ -116,7 +122,7 @@ class ChatContinuityTests(unittest.TestCase):
             ],
         )
 
-        history, messages = main._build_messages(request, "conv-dup")
+        history, messages, diagnostics = main._build_messages(request, "conv-dup")
         self.assertEqual(len(history), 2)
         self.assertEqual(
             messages[1:],
@@ -126,8 +132,9 @@ class ChatContinuityTests(unittest.TestCase):
                 {"role": "user", "content": "Tell me again"},
             ],
         )
+        self.assertIsInstance(diagnostics, main.SelectionDiagnostics)
 
-    def test_build_messages_bounds_history_to_max(self) -> None:
+    def test_build_messages_bounds_history_with_smart_context(self) -> None:
         long_history = [
             main.Message(role="user" if i % 2 == 0 else "assistant", content=f"m-{i}")
             for i in range(30)
@@ -138,16 +145,18 @@ class ChatContinuityTests(unittest.TestCase):
             messages=long_history,
         )
 
-        history, messages = main._build_messages(request, "conv-bound")
-        self.assertEqual(len(history), main.MAX_HISTORY_MESSAGES)
-        self.assertEqual(history[0]["content"], "m-10")
+        history, messages, diagnostics = main._build_messages(request, "conv-bound")
+        self.assertEqual(len(history), 4)
+        self.assertEqual(history[0]["content"], "m-26")
+        self.assertEqual(history[-1]["content"], "m-29")
         self.assertEqual(messages[-1], {"role": "user", "content": "final"})
+        self.assertIsInstance(diagnostics, main.SelectionDiagnostics)
 
     def test_build_messages_keeps_memory_sources_separate(self) -> None:
-        _, messages = main._build_messages(
+        _, messages, diagnostics = main._build_messages(
             main.ChatRequest(
                 conversationId="conv-context",
-                message="What should I use?",
+                message="What should I use for concise local SQLite storage?",
                 context={
                     "user_profile": "Prefers concise explanations.",
                     "conversation_memory": "Previously selected SQLite.",
@@ -161,6 +170,9 @@ class ChatContinuityTests(unittest.TestCase):
             [message["content"].split(":", 1)[0] for message in messages[1:4]],
             ["User Profile", "Conversation Memory", "Document Rag"],
         )
+        self.assertIsInstance(diagnostics, main.SelectionDiagnostics)
+        self.assertTrue(diagnostics.enabled)
+        self.assertEqual(diagnostics.selected_count, 3)
 
     def test_archive_generation_validates_and_returns_topic_chunks(self) -> None:
         chunk = {

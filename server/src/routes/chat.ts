@@ -40,6 +40,7 @@ const ARCHIVE_CANDIDATE_LIMIT = 8;
 const DOCUMENT_CANDIDATE_LIMIT = 8;
 const ARCHIVE_UPDATE_INTERVAL = 8;
 const ARCHIVE_MAX_SOURCE_MESSAGES = 16;
+const ROUTING_CONTEXT_MESSAGES = 4;
 const inFlightArchives = new Set<string>();
 
 interface PreparedArchiveUpdate {
@@ -107,21 +108,98 @@ function buildRetrievalQuery(chatId: string, message: string): string {
   return [...recent.map((item) => item.content), message].join("\n");
 }
 
+export interface RoutingHistoryMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+function hasExplicitHistoricalIntent(text: string): boolean {
+  const normalized = text.trim();
+  if (!normalized) return false;
+  return (
+    /\bwhat\s+(did|have|had)\s+(we|us)\s+(discuss|talk|decide|consider|choose|plan)\b/i.test(normalized)
+    || /\b(our|the)\s+(last|previous|prior|earlier|old)\s+(conversation|chat|discussion|talk|exchange)\b/i.test(normalized)
+    || /\b(last|previous|prior|earlier|old)\s+(conversation|chat|discussion|talk|exchange)\b/i.test(normalized)
+    || /\b(remember|recall|remind)\b.*\b(last|previous|prior|earlier|before|yesterday|conversation|chat|discussion|talk|old)\b/i.test(normalized)
+    || /\brecall\b.*\bwhat\s+(we|us)\s+(decided|considered|discussed|talked about)\b/i.test(normalized)
+    || /\b(remind me|remind us)\b.*\b(talked|discussed|decided|considered|before|earlier|previous)\b/i.test(normalized)
+    || /\b(what|which)\b.*\b(idea|approach|strategy|decision|plan|discussion)\b.*\b(previously|earlier|before|last|prior|previous)\b/i.test(normalized)
+    || /\b(idea|approach|strategy|decision|plan|discussion)\b.*\b(we|us)\s+(discussed|talked|considered|decided)\b.*\b(earlier|before|yesterday|previously|last|prior)\b/i.test(normalized)
+    || /\b(we|us)\s+(previously|earlier)\s+(considered|discussed|talked|decided|planned)\b/i.test(normalized)
+    || /\b(previously|earlier|before)\s+(considered|discussed|talked|decided|planned)\b/i.test(normalized)
+  );
+}
+
+function isContextualHistoricalFollowUp(text: string): boolean {
+  const normalized = text.trim();
+  if (!normalized) return false;
+  return (
+    /\b(do|can|could)\s+(you|we)\s+(remember|recall)\b/i.test(normalized)
+    || /\b(remember|recall)\s+(that|this|it|the|what|which|how|when|where|who)\b/i.test(normalized)
+    || /^(what about|how about|and|also|tell me more|more about|that idea|that approach|that strategy|the idea|the approach|the strategy)\b/i.test(normalized)
+    || /^(what|which|how)\s+(was|is|did|do|does)\s+(that|this|it|the\s+(idea|approach|strategy|decision|plan|discussion))\b/i.test(normalized)
+  );
+}
+
+export function decideRetrieval(
+  message: string,
+  recentContext: RoutingHistoryMessage[] = [],
+): {
+  sources: Set<"profile" | "archive" | "documents">;
+  reason: string;
+} {
+  const text = message.trim();
+  const sources = new Set<"profile" | "archive" | "documents">();
+  if (/^(hi|hello|hey|thanks?|thank you|ok(?:ay)?|yes|no|sure|got it|great|cool|good|bye)[.!?\s]*$/i.test(text)) {
+    return { sources, reason: "greeting-or-acknowledgement" };
+  }
+  if (/\b(my|user)\s+(preference|profile|style)\b/i.test(text)) sources.add("profile");
+  if (
+    hasExplicitHistoricalIntent(text)
+    || /\b(previous|earlier|yesterday|last time|before|historical|old discussion|what did we|continue from|our previous)\b/i.test(text)
+  ) {
+    sources.add("archive");
+  }
+  if (
+    !sources.has("archive")
+    && isContextualHistoricalFollowUp(text)
+    && recentContext
+      .slice(-ROUTING_CONTEXT_MESSAGES)
+      .some((item) => item.role === "user" && hasExplicitHistoricalIntent(item.content))
+  ) {
+    sources.add("archive");
+  }
+  if (/\b(my document|uploaded document|the document|from the document|document I uploaded|in the file)\b/i.test(text)) {
+    sources.add("documents");
+  }
+  if (sources.size) return { sources, reason: "explicit-retrieval-intent" };
+  if (/^(what is an? |what are |explain |describe |how does |how do |why does |why do )/i.test(text)) {
+    return { sources, reason: "general-knowledge-question" };
+  }
+  return { sources, reason: "ambiguous-conservative-fallback" };
+}
+
 async function retrievePromptContext(
   chatId: string,
   message: string,
   historyCandidates: ContextCandidate[] = [],
+  routingHistory: RoutingHistoryMessage[] = [],
 ): Promise<{ context?: Record<string, string>; candidates?: ContextCandidate[] }> {
   const totalStartedAt = performance.now();
   const query = buildRetrievalQuery(chatId, message);
+  const decision = decideRetrieval(message, routingHistory);
+  const selected = decision.sources;
 
   const profileStartedAt = performance.now();
-  const profile = retrieveRelevantProfileScored(query, PROFILE_CANDIDATE_LIMIT);
+  const profile = selected.has("profile")
+    ? retrieveRelevantProfileScored(query, PROFILE_CANDIDATE_LIMIT)
+    : [];
   const profileMs = performance.now() - profileStartedAt;
 
   const embedCheckStartedAt = performance.now();
   const hasEmbeddings =
-    getMemoryCounts().embeddedIndexRecords > 0 || getDocumentEmbeddingCount() > 0;
+    (selected.has("archive") && getMemoryCounts().embeddedIndexRecords > 0)
+    || (selected.has("documents") && getDocumentEmbeddingCount() > 0);
   const embedCheckMs = performance.now() - embedCheckStartedAt;
 
   let queryEmbedding: number[] | undefined;
@@ -140,11 +218,17 @@ async function retrievePromptContext(
   }
 
   const archiveStartedAt = performance.now();
-  const memories = retrieveConversationMemories(query, ARCHIVE_CANDIDATE_LIMIT, queryEmbedding);
+  const memories = selected.has("archive")
+    ? retrieveConversationMemories(query, ARCHIVE_CANDIDATE_LIMIT, queryEmbedding)
+        .filter((item) => item.relevance > 0.35 || item.semanticSimilarity >= 0.45)
+    : [];
   const archiveRetrievalMs = performance.now() - archiveStartedAt;
 
   const documentStartedAt = performance.now();
-  const documents = searchLocalDocuments(query, DOCUMENT_CANDIDATE_LIMIT, queryEmbedding);
+  const documents = selected.has("documents")
+    ? searchLocalDocuments(query, DOCUMENT_CANDIDATE_LIMIT, queryEmbedding, chatId)
+        .filter((item) => item.score > 0.35 || item.semanticSimilarity >= 0.45)
+    : [];
   const documentRetrievalMs = performance.now() - documentStartedAt;
   const hasDocuments = getDocumentCounts().documents > 0;
 
@@ -162,6 +246,9 @@ async function retrievePromptContext(
     archiveChunks: memories.length,
     documentChunks: documents.length,
     semanticQuery: Boolean(queryEmbedding),
+    decision: decision.reason,
+    selectedSources: [...selected],
+    skippedSources: ["profile", "archive", "documents"].filter((source) => !selected.has(source as "profile" | "archive" | "documents")),
   });
   const context: Record<string, string> = {};
   const candidates: ContextCandidate[] = [...historyCandidates];
@@ -336,26 +423,58 @@ async function executeArchiveUpdate(task: PreparedArchiveUpdate): Promise<boolea
   const { chatId, messages, targetMessageCount, client, startedAt } = task;
   try {
     const sourceOffset = Math.max(0, messages.length - ARCHIVE_MAX_SOURCE_MESSAGES);
+    const trivial = /^(hi|hello|hey|thanks?|thank you|ok(?:ay)?|yes|no|sure|got it|great|cool|good|bye)[.!?\s]*$/i;
     const sourceMessages = messages
       .map((item, index) => ({ item, sourceIndex: index }))
       .slice(sourceOffset)
-      .filter(({ item }) => item.role === "user" || item.role === "ai");
+      .filter(({ item }) => item.role === "user" || item.role === "ai")
+      .filter(({ item }) => item.content.trim().length >= 12 && !trivial.test(item.content.trim()));
 
     if (sourceMessages.length < 2) {
       recordArchiveJobFailure(chatId, targetMessageCount, "Insufficient user/assistant messages for archive");
       return false;
     }
 
-    const response = await client.generateConversationArchive({
-      conversationId: chatId,
-      existingTopics: getConversationArchive(chatId).map((chunk) => chunk.topic),
-      messages: sourceMessages.map(({ item, sourceIndex }) => ({
-        role: item.role === "ai" ? "assistant" as const : "user" as const,
-        content: item.content,
-        sourceIndex,
-      })),
-    });
-    const chunks = response.chunks.map((chunk) => ({ ...chunk, embedding: null as number[] | null }));
+    const chunks: Array<{
+      topic: string;
+      summary: string;
+      importantFacts: string[];
+      decisions: string[];
+      reasoning: string[];
+      constraints: string[];
+      unresolvedQuestions: string[];
+      sourceStartIndex: number;
+      sourceEndIndex: number;
+      status: "current";
+      embedding: number[] | null;
+    }> = [];
+    for (let offset = 0; offset < sourceMessages.length; offset += 8) {
+      const batch = sourceMessages.slice(offset, offset + 8);
+      const content = batch.map(({ item }) => item.content.trim()).join("\n");
+      if (content.length < 24) continue;
+      const first = batch[0].item.content.trim();
+      const topic = first.replace(/\s+/g, " ").slice(0, 72) || "Conversation knowledge";
+      const decisions = batch
+        .filter(({ item }) => /\b(decide|chosen?|selected?|prefer|will|plan|select|choose)\b/i.test(item.content))
+        .map(({ item }) => item.content.trim());
+      chunks.push({
+        topic,
+        summary: content.slice(0, 1200),
+        importantFacts: batch.map(({ item }) => item.content.trim()),
+        decisions,
+        reasoning: [],
+        constraints: [],
+        unresolvedQuestions: [],
+        sourceStartIndex: batch[0].sourceIndex,
+        sourceEndIndex: batch.at(-1)!.sourceIndex,
+        status: "current",
+        embedding: null,
+      });
+    }
+    if (!chunks.length) {
+      recordArchiveJobFailure(chatId, targetMessageCount, "No meaningful content for archive");
+      return false;
+    }
     try {
       const embeddings = await client.embedTexts(chunks.map((chunk) =>
         `${chunk.topic} ${chunk.summary} ${chunk.importantFacts.join(" ")} ${chunk.decisions.join(" ")}`
@@ -405,12 +524,12 @@ export async function updateConversationArchive(
   return task ? executeArchiveUpdate(task) : false;
 }
 
-export async function retryPendingArchiveJobs(client: AIServiceClient = aiClient): Promise<number> {
+export async function retryPendingArchiveJobs(): Promise<number> {
   const jobs = listRetryableArchiveJobs();
   let succeeded = 0;
   for (const job of jobs) {
     if (!getChat(job.conversationId)) continue;
-    const ok = await updateConversationArchive(job.conversationId, { client });
+    const ok = await updateConversationArchive(job.conversationId);
     if (ok) succeeded += 1;
   }
   return succeeded;
@@ -509,7 +628,12 @@ router.post("/:chatId/messages", async (req, res, next) => {
     maybeSetInitialTitle(chatId, message, history.length > 0);
     const userMessage = addMessage(chatId, message, "user");
     learnExplicitPreference(message, userMessage.id);
-    const retrieval = await retrievePromptContext(chatId, message, historyBundle.candidates);
+    const retrieval = await retrievePromptContext(
+      chatId,
+      message,
+      historyBundle.candidates,
+      historyBundle.messages.slice(-ROUTING_CONTEXT_MESSAGES),
+    );
     const response = await aiClient.chat({
       message,
       conversationId: chatId,
@@ -555,7 +679,12 @@ router.post("/:chatId/messages/stream", async (req, res, next) => {
     maybeSetInitialTitle(chatId, message, history.length > 0);
     const userMessage = addMessage(chatId, message, "user");
     learnExplicitPreference(message, userMessage.id);
-    const retrieval = await retrievePromptContext(chatId, message, historyBundle.candidates);
+    const retrieval = await retrievePromptContext(
+      chatId,
+      message,
+      historyBundle.candidates,
+      historyBundle.messages.slice(-ROUTING_CONTEXT_MESSAGES),
+    );
     const upstream = await aiClient.streamChat(
       {
         message,

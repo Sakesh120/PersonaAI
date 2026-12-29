@@ -191,6 +191,7 @@ app.post(
         mimeType,
         chunks,
         file.size,
+        typeof req.body?.conversationId === "string" ? req.body.conversationId : undefined,
       );
       res.status(201).json(result);
     } catch (error) {
@@ -234,7 +235,12 @@ app.post("/api/documents/search", async (req, res, next) => {
         console.warn("Local document embedding unavailable; using keyword retrieval:", error);
       }
     }
-    const results = searchLocalDocuments(query, resultLimit, queryEmbedding);
+    const results = searchLocalDocuments(
+      query,
+      resultLimit,
+      queryEmbedding,
+      typeof req.body?.conversationId === "string" ? req.body.conversationId : undefined,
+    );
     res.json(results);
   } catch (error) {
     next(error);
