@@ -93,6 +93,19 @@ _DOC_HEADER_RE = re.compile(
     r"^\[Document ID:\s*([^;\]]+);\s*original filename:\s*([^;\]]+);\s*chunk ID:\s*([^\]]+)\]\s*\n?",
     re.IGNORECASE,
 )
+_ARCHIVE_PROVENANCE_LINE_RE = re.compile(
+    r"(?m)^\s*Provenance:\s*conversation\s+[^,\n]+,\s*messages\s+\d+-\d+\s*$",
+    re.IGNORECASE,
+)
+
+MEMORY_AWARENESS_INSTRUCTION = (
+    "Retrieved Context:\n"
+    "Relevant information from previous conversations or stored memory may be provided below. "
+    "Use it naturally as part of your available knowledge. "
+    "Do not claim you cannot access previous conversations when relevant memories are provided. "
+    "Do not mention internal retrieval details, message numbers, chunk IDs, or database sources. "
+    "If information is missing, acknowledge the limitation rather than inventing it."
+)
 
 
 def _stem(word: str) -> str:
@@ -887,11 +900,9 @@ def _safe_trim_candidate(
 def _format_document_header(candidate: ContextCandidate) -> str | None:
     if candidate.metadata.get("preserve_label"):
         return None
-    doc_id = candidate.metadata.get("documentId") or candidate.source_id
     name = candidate.metadata.get("name") or candidate.source_name
-    chunk_id = candidate.metadata.get("chunkId") or candidate.candidate_id
-    if doc_id and name:
-        return f"[Document ID: {doc_id}; original filename: {name}; chunk ID: {chunk_id}]"
+    if name:
+        return f"[Document: original filename: {name}]"
     return None
 
 
@@ -929,10 +940,14 @@ def assemble_selected_messages(
         )
         lines = []
         for item in archives_sorted:
-            text = item.effective_content().strip()
+            text = _ARCHIVE_PROVENANCE_LINE_RE.sub("", item.effective_content()).strip()
             if not text.startswith("-"):
                 text = f"- {text}"
             lines.append(text)
+        messages.append({
+            "role": "system",
+            "content": MEMORY_AWARENESS_INSTRUCTION,
+        })
         messages.append({
             "role": "system",
             "content": "Conversation Memory:\nRelevant historical conversation knowledge:\n" + "\n".join(lines),

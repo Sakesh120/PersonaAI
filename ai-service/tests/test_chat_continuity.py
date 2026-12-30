@@ -13,6 +13,7 @@ from fastapi import HTTPException
 
 from app import main
 from app.services import ollama_client
+from app.services.smart_context_selector import MEMORY_AWARENESS_INSTRUCTION
 
 
 class _FakeStreamResponse:
@@ -167,12 +168,59 @@ class ChatContinuityTests(unittest.TestCase):
             "conv-context",
         )
         self.assertEqual(
-            [message["content"].split(":", 1)[0] for message in messages[1:4]],
-            ["User Profile", "Conversation Memory", "Document Rag"],
+            [message["content"].split(":", 1)[0] for message in messages[1:5]],
+            ["User Profile", "Retrieved Context", "Conversation Memory", "Document Rag"],
         )
         self.assertIsInstance(diagnostics, main.SelectionDiagnostics)
         self.assertTrue(diagnostics.enabled)
         self.assertEqual(diagnostics.selected_count, 3)
+
+    def test_build_messages_adds_memory_awareness_only_with_retrieved_memory(self) -> None:
+        _, messages, _ = main._build_messages(
+            main.ChatRequest(
+                conversationId="conv-memory-awareness",
+                message="What database did we select?",
+                context={
+                    "conversation_memory": (
+                        "Previously selected SQLite.\n"
+                        "Provenance: conversation conv-1, messages 0-3"
+                    ),
+                },
+                messages=[],
+            ),
+            "conv-memory-awareness",
+        )
+        instruction_messages = [
+            message for message in messages
+            if message["content"].startswith("Retrieved Context:\n")
+        ]
+        self.assertEqual(len(instruction_messages), 1)
+        self.assertEqual(
+            instruction_messages[0]["content"],
+            MEMORY_AWARENESS_INSTRUCTION,
+        )
+        memory_message = next(
+            message for message in messages
+            if message["content"].startswith("Conversation Memory:")
+        )
+        self.assertNotIn("Provenance:", memory_message["content"])
+        self.assertNotIn("messages 0-3", memory_message["content"])
+        self.assertNotIn("conv-1", memory_message["content"])
+
+        _, no_context_messages, _ = main._build_messages(
+            main.ChatRequest(
+                conversationId="conv-no-memory-awareness",
+                message="Hello",
+                messages=[],
+            ),
+            "conv-no-memory-awareness",
+        )
+        self.assertFalse(
+            any(
+                message["content"].startswith("Retrieved Context:\n")
+                for message in no_context_messages
+            )
+        )
 
     def test_archive_generation_validates_and_returns_topic_chunks(self) -> None:
         chunk = {

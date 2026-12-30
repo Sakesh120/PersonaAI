@@ -54,6 +54,8 @@ class SmartContextSelectorTests(unittest.TestCase):
         doc_msg = next(m for m in result.messages if "Document Rag:" in m["content"])
         self.assertIn("architecture.md", doc_msg["content"])
         self.assertIn("SQLite database", doc_msg["content"])
+        self.assertNotIn("Document ID:", doc_msg["content"])
+        self.assertNotIn("chunk ID:", doc_msg["content"])
 
     # 2. Multiple sources containing complementary information
     def test_02_multiple_sources_complementary_information(self) -> None:
@@ -96,6 +98,26 @@ class SmartContextSelectorTests(unittest.TestCase):
         )
         selected_types = {c.source_type for c in result.selected_candidates}
         self.assertEqual(selected_types, {"user_profile", "conversation_archive", "document_rag"})
+        instruction = next(
+            m for m in result.messages
+            if m["content"].startswith("Retrieved Context:\n")
+        )
+        self.assertEqual(
+            instruction["content"],
+            "Retrieved Context:\n"
+            "Relevant information from previous conversations or stored memory may be provided below. "
+            "Use it naturally as part of your available knowledge. "
+            "Do not claim you cannot access previous conversations when relevant memories are provided. "
+            "Do not mention internal retrieval details, message numbers, chunk IDs, or database sources. "
+            "If information is missing, acknowledge the limitation rather than inventing it.",
+        )
+        memory_msg = next(
+            m for m in result.messages
+            if m["content"].startswith("Conversation Memory:")
+        )
+        self.assertNotIn("Provenance:", memory_msg["content"])
+        self.assertNotIn("messages 0-3", memory_msg["content"])
+        self.assertNotIn("conv-1", memory_msg["content"])
 
     # 3. Exact duplicate content across document and archive sources
     def test_03_exact_duplicate_across_document_and_archive(self) -> None:
