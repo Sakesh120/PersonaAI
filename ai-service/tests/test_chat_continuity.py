@@ -222,6 +222,49 @@ class ChatContinuityTests(unittest.TestCase):
             )
         )
 
+    def test_build_messages_filters_historical_assistant_denials_with_memory(self) -> None:
+        _, messages, _ = main._build_messages(
+            main.ChatRequest(
+                conversationId="conv-denial-filter",
+                message="do you remember the learning strategy",
+                context={
+                    "conversation_memory": (
+                        "Relevant historical conversation knowledge:\n"
+                        "- Topic: learning strategy\n"
+                        "  I don't have access to your personal chat history or past conversations "
+                        "outside of this current session. My memory is limited strictly to the context "
+                        "provided within this specific conversation thread.\n"
+                        "  The learning strategy uses problem-driven, reasoning-focused explanations.\n"
+                        "  Provenance: conversation conv-old, messages 0-3"
+                    ),
+                },
+                messages=[
+                    main.Message(role="user", content="what do you remember from our last conversation"),
+                    main.Message(
+                        role="assistant",
+                        content=(
+                            "I don't have any memories of our previous conversations right now. "
+                            "Each chat session starts fresh for me."
+                        ),
+                    ),
+                ],
+            ),
+            "conv-denial-filter",
+        )
+        memory_message = next(
+            message for message in messages
+            if message["content"].startswith("Conversation Memory:")
+        )
+        self.assertNotIn("I don't have access", memory_message["content"])
+        self.assertIn("problem-driven, reasoning-focused", memory_message["content"])
+        self.assertFalse(
+            any(
+                message["role"] == "assistant"
+                and "I don't have any memories" in message["content"]
+                for message in messages
+            )
+        )
+
     def test_archive_generation_validates_and_returns_topic_chunks(self) -> None:
         chunk = {
             "topic": "SQLite persistence",

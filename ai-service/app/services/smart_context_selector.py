@@ -97,6 +97,36 @@ _ARCHIVE_PROVENANCE_LINE_RE = re.compile(
     r"(?m)^\s*Provenance:\s*conversation\s+[^,\n]+,\s*messages\s+\d+-\d+\s*$",
     re.IGNORECASE,
 )
+_HISTORICAL_MEMORY_DENIAL_RE = re.compile(
+    r"(?is)"
+    r"(?:"
+    r"I (?:don't|do not) have (?:any )?(?:access to|memories of|a record of|specific memory of)"
+    r"|I (?:don't|do not) have access to (?:any )?previous conversations"
+    r"|my memory is limited (?:strictly )?to (?:the )?(?:current|this) (?:chat|conversation|session)"
+    r"|each chat session starts fresh for me"
+    r"|my memory is reset with each new chat"
+    r")"
+)
+_HISTORICAL_DENIAL_SENTENCE_RE = re.compile(
+    r"(?is)"
+    r"(?:"
+    r"I (?:don't|do not) have (?:any )?(?:access to|memories of|a record of|specific memory of)"
+    r"|my memory is limited (?:strictly )?to (?:the )?(?:current|this) (?:chat|conversation|session)"
+    r"|each chat session starts fresh for me"
+    r"|my memory is reset with each new chat"
+    r")"
+    r".*?[.!?](?:\s*|$)"
+)
+_HISTORICAL_DENIAL_RESPONSE_RE = re.compile(
+    r"(?is)"
+    r"I (?:don't|do not) have (?:any )?(?:access to|memories of|a record of|specific memory of)"
+    r".*?"
+    r"(?:"
+    r"Is there anything specific from those topics you'd like to revisit or explore further\?"
+    r"|Is there a specific aspect of space you'd like to dive into\?"
+    r"|What kind of learning are you focusing on\?"
+    r")"
+)
 
 MEMORY_AWARENESS_INSTRUCTION = (
     "Retrieved Context:\n"
@@ -906,6 +936,13 @@ def _format_document_header(candidate: ContextCandidate) -> str | None:
     return None
 
 
+def _sanitize_historical_memory_text(text: str) -> str:
+    sanitized = _HISTORICAL_DENIAL_RESPONSE_RE.sub("", text)
+    sanitized = _HISTORICAL_DENIAL_SENTENCE_RE.sub("", sanitized)
+    sanitized = re.sub(r"\n{3,}", "\n\n", sanitized)
+    return sanitized.strip()
+
+
 def assemble_selected_messages(
     *,
     system_prompt: str,
@@ -941,17 +978,21 @@ def assemble_selected_messages(
         lines = []
         for item in archives_sorted:
             text = _ARCHIVE_PROVENANCE_LINE_RE.sub("", item.effective_content()).strip()
+            text = _sanitize_historical_memory_text(text)
+            if not text:
+                continue
             if not text.startswith("-"):
                 text = f"- {text}"
             lines.append(text)
-        messages.append({
-            "role": "system",
-            "content": MEMORY_AWARENESS_INSTRUCTION,
-        })
-        messages.append({
-            "role": "system",
-            "content": "Conversation Memory:\nRelevant historical conversation knowledge:\n" + "\n".join(lines),
-        })
+        if lines:
+            messages.append({
+                "role": "system",
+                "content": MEMORY_AWARENESS_INSTRUCTION,
+            })
+            messages.append({
+                "role": "system",
+                "content": "Conversation Memory:\nRelevant historical conversation knowledge:\n" + "\n".join(lines),
+            })
 
     # Partition structured RAG documents vs legacy generic context entries.
     rag_docs = [d for d in documents if not d.metadata.get("preserve_label")]
@@ -1000,6 +1041,12 @@ def assemble_selected_messages(
     )
     for item in history_sorted:
         role = item.role if item.role in {"user", "assistant"} else "user"
+        if (
+            role == "assistant"
+            and archives
+            and _HISTORICAL_MEMORY_DENIAL_RE.search(item.content)
+        ):
+            continue
         messages.append({"role": role, "content": item.content})
 
     # Mandatory current user query is ALWAYS appended last and untouched.

@@ -511,6 +511,70 @@ class SmartContextSelectorTests(unittest.TestCase):
             ],
         )
 
+    def test_historical_assistant_denials_are_removed_when_archive_memory_is_selected(self) -> None:
+        candidates = [
+            {
+                "id": "archive:strategy",
+                "sourceType": "conversation_archive",
+                "content": (
+                    "- Topic: Learning strategy\n"
+                    "  Status: current\n"
+                    "  I don't have access to your personal chat history or past conversations outside "
+                    "of this current session. My memory is limited strictly to the context provided "
+                    "within this specific conversation thread.\n"
+                    "  The learning strategy uses problem-driven, reasoning-focused explanations.\n"
+                    "  Provenance: conversation conv-old, messages 0-3"
+                ),
+                "sourceId": "conv-old",
+                "sourceName": "Learning strategy",
+                "retrievalScore": 3.0,
+                "position": 0,
+                "metadata": {
+                    "provenance": {
+                        "conversationId": "conv-old",
+                        "sourceStartIndex": 0,
+                        "sourceEndIndex": 3,
+                    }
+                },
+            },
+            {
+                "id": "history:user",
+                "sourceType": "conversation_history",
+                "role": "user",
+                "content": "what do you remember from our last conversation",
+                "position": 0,
+            },
+            {
+                "id": "history:denial",
+                "sourceType": "conversation_history",
+                "role": "assistant",
+                "content": (
+                    "I don't have any memories of our previous conversations right now. "
+                    "Each chat session starts fresh for me."
+                ),
+                "position": 1,
+            },
+        ]
+        result = self.selector.select(
+            query="do you remember the learning strategy",
+            system_prompt=SYSTEM_PROMPT,
+            raw_candidates=candidates,
+            token_estimator=self.estimator,
+        )
+        memory_message = next(
+            m for m in result.messages
+            if m["content"].startswith("Conversation Memory:")
+        )
+        self.assertNotIn("I don't have access", memory_message["content"])
+        self.assertIn("problem-driven, reasoning-focused", memory_message["content"])
+        self.assertFalse(
+            any(
+                m["role"] == "assistant"
+                and "I don't have any memories" in m["content"]
+                for m in result.messages
+            )
+        )
+
     # 13. Mandatory current-query preservation (never dropped or duplicated)
     def test_13_current_query_preserved_and_not_duplicated(self) -> None:
         current_query = "Explain exact query preservation without cutting this long question."
