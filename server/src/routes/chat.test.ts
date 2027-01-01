@@ -349,6 +349,122 @@ describe("chat continuity API", () => {
     expect(sentCandidates.some((c) => c.sourceType === "document_rag" && c.sourceId === "doc-react" && c.sourceName === "react-guide.txt" && c.position === 0)).toBe(true);
   });
 
+  it("retrieves Alyssa Grace evidence for an uncertain entity question and rejects unrelated evidence", async () => {
+    const now = new Date().toISOString();
+    await fetch(`${apiUrl}/api/chats`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: "conv-alyssa", title: "Alyssa" }),
+    });
+    database.prepare(`
+      INSERT INTO documents (id, name, mime_type, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run("doc-alyssa", "alyssa-profile.txt", "text/plain", now, now);
+    database.prepare(`
+      INSERT INTO document_chunks (id, document_id, chunk_index, text, embedding_json, created_at)
+      VALUES (?, ?, ?, ?, NULL, ?)
+    `).run(
+      "alyssa-chunk",
+      "doc-alyssa",
+      0,
+      "Alyssa Grace is a product designer who led the 2019 community program.",
+      now,
+    );
+
+    const response = await fetch(`${apiUrl}/api/chats/conv-alyssa/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Who is Alyssa Grace?" }),
+    });
+    expect(response.status).toBe(200);
+    expect(recordedRequests[0].body.context?.document_rag).toContain("Alyssa Grace is a product designer");
+    expect(recordedRequests[0].body.candidates?.some((candidate) =>
+      candidate.sourceType === "document_rag"
+      && candidate.sourceId === "doc-alyssa"
+      && candidate.content.includes("Alyssa Grace")
+    )).toBe(true);
+
+    const unrelatedResponse = await fetch(`${apiUrl}/api/chats/conv-alyssa/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Who is Boris?" }),
+    });
+    expect(unrelatedResponse.status).toBe(200);
+    expect(recordedRequests[1].body.context?.document_rag).toContain("No relevant passages were retrieved");
+    expect(recordedRequests[1].body.candidates?.some((candidate) =>
+      candidate.sourceType === "document_rag"
+    )).toBe(false);
+  });
+
+  it("preserves private document isolation and returns document metadata without embedding", async () => {
+    const now = new Date().toISOString();
+    const insertChat = database.prepare(
+      "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)"
+    );
+    insertChat.run("conv-private-a", "Private A", now, now);
+    insertChat.run("conv-private-b", "Private B", now, now);
+    insertChat.run("conv-empty-docs", "Empty", now, now);
+    const insertDocument = database.prepare(`
+      INSERT INTO documents (id, name, mime_type, conversation_id, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    insertDocument.run("doc-private-a", "private-a.txt", "text/plain", "conv-private-a", now, now);
+    insertDocument.run("doc-private-b", "private-b.txt", "text/plain", "conv-private-b", now, now);
+    const insertChunk = database.prepare(`
+      INSERT INTO document_chunks (id, document_id, chunk_index, text, embedding_json, created_at)
+      VALUES (?, ?, ?, ?, NULL, ?)
+    `);
+    insertChunk.run("chunk-private-a", "doc-private-a", 0, "Alyssa Grace is the private A subject.", now);
+    insertChunk.run("chunk-private-b", "doc-private-b", 0, "Boris is the private B subject.", now);
+
+    await fetch(`${apiUrl}/api/chats/conv-private-a/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Who is Alyssa Grace?" }),
+    });
+    expect(recordedRequests[0].body.context?.document_rag).toContain("Alyssa Grace");
+    expect(recordedRequests[0].body.candidates?.some((candidate) =>
+      candidate.sourceId === "doc-private-a"
+    )).toBe(true);
+
+    await fetch(`${apiUrl}/api/chats/conv-private-a/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Who is Boris?" }),
+    });
+    expect(recordedRequests[1].body.candidates?.some((candidate) =>
+      candidate.sourceId === "doc-private-b"
+    )).toBe(false);
+
+    await fetch(`${apiUrl}/api/chats/conv-private-b/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Who is Boris?" }),
+    });
+    expect(recordedRequests[2].body.context?.document_rag).toContain("Boris");
+    expect(recordedRequests[2].body.candidates?.some((candidate) =>
+      candidate.sourceId === "doc-private-b"
+    )).toBe(true);
+
+    await fetch(`${apiUrl}/api/chats/conv-private-a/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Do you have any document now?" }),
+    });
+    expect(recordedRequests[3].body.context?.document_rag).toContain("private-a.txt");
+    expect(recordedRequests[3].body.context?.document_rag).not.toContain("private-b.txt");
+    expect(recordedRequests[3].body.candidates?.some((candidate) =>
+      candidate.metadata?.documentManagement === true
+    )).toBe(true);
+
+    await fetch(`${apiUrl}/api/chats/conv-empty-docs/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "What?" }),
+    });
+    expect(recordedRequests[4].body.context?.document_rag).toBeUndefined();
+  });
+
   it("routes explicit historical questions and bounded contextual follow-ups to the archive", async () => {
     const { decideRetrieval } = await import("./chat.js");
     const explicitQuestions = [
@@ -383,6 +499,44 @@ describe("chat continuity API", () => {
     expect(decideRetrieval("Hi, good evening.", historicalHistory).sources.has("archive")).toBe(false);
     expect(decideRetrieval("What is a hash table?", historicalHistory).reason).toBe("general-knowledge-question");
     expect(decideRetrieval("Explain binary search.", historicalHistory).reason).toBe("general-knowledge-question");
+  });
+
+  it("makes uncertain and short substantive questions document-eligible but skips conversational messages", async () => {
+    const { decideRetrieval } = await import("./chat.js");
+    const eligible = [
+      "do you know who is Alyssa Grace",
+      "Who is Alyssa Grace?",
+      "Alyssa Grace?",
+      "What?",
+      "Explain this concept.",
+    ];
+    for (const question of eligible) {
+      const decision = decideRetrieval(question);
+      expect(decision.sources.has("documents")).toBe(true);
+      expect(decision.reason).not.toBe("ambiguous-conservative-fallback");
+    }
+    expect(decideRetrieval("Hi").sources.has("documents")).toBe(false);
+    expect(decideRetrieval("Thanks!").sources.has("documents")).toBe(false);
+    expect(decideRetrieval("Can you tell me a joke?").sources.has("documents")).toBe(false);
+    expect(decideRetrieval("Do you have any document now?").action).toBe("document-management");
+  });
+
+  it("keeps Alyssa Grace in the retrieval query and does not let old history replace it", async () => {
+    const now = new Date().toISOString();
+    database.prepare(
+      "INSERT INTO chats (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)"
+    ).run("conv-query", "Query", now, now);
+    const insertMessage = database.prepare(
+      "INSERT INTO messages (id, content, role, conversation_id, created_at) VALUES (?, ?, ?, ?, ?)"
+    );
+    insertMessage.run("query-old-user", "We discussed a completely unrelated topic.", "user", "conv-query", now);
+    insertMessage.run("query-old-ai", "The unrelated topic was about weather.", "ai", "conv-query", now);
+    const { buildRetrievalQuery } = await import("./chat.js");
+    const query = buildRetrievalQuery("conv-query", "Who is Alyssa Grace?");
+    expect(query).toContain("Who is Alyssa Grace?");
+    expect(query).toContain("Alyssa Grace");
+    expect(query).not.toContain("unrelated topic");
+    expect(buildRetrievalQuery("conv-query", "What about it?")).toContain("We discussed a completely unrelated topic.");
   });
 
   it("retrieves archive knowledge across conversations for a contextual follow-up", async () => {

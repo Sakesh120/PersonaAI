@@ -5,7 +5,7 @@ contextBridge.exposeInMainWorld("electronAPI", {
 
   getFiles: () => ipcRenderer.invoke("files:get"),
 
-  selectFiles: () => ipcRenderer.invoke("files:select"),
+  selectFiles: (conversationId) => ipcRenderer.invoke("files:select", conversationId),
 
   deleteFile: (id) => ipcRenderer.invoke("files:delete", id),
 

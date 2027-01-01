@@ -34,6 +34,7 @@ function documentRecord(row: DocumentRow) {
     name: row.name,
     mimeType: row.mime_type,
     size: row.size,
+    conversationId: row.conversation_id,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     chunkCount: row.chunk_count,
@@ -82,21 +83,22 @@ export function createLocalDocument(
   return getLocalDocument(id);
 }
 
-export function listLocalDocuments() {
+export function listLocalDocuments(conversationId?: string) {
   const rows = database.prepare(`
-    SELECT d.id, d.name, d.mime_type, d.size, d.created_at, d.updated_at,
+    SELECT d.id, d.name, d.mime_type, d.size, d.conversation_id, d.created_at, d.updated_at,
       COUNT(c.id) AS chunk_count
     FROM documents d
     LEFT JOIN document_chunks c ON c.document_id = d.id
+    WHERE ? IS NULL OR d.conversation_id IS NULL OR d.conversation_id = ?
     GROUP BY d.id
     ORDER BY d.created_at DESC
-  `).all() as DocumentRow[];
+  `).all(conversationId ?? null, conversationId ?? null) as DocumentRow[];
   return rows.map(documentRecord);
 }
 
 export function getLocalDocument(id: string) {
   const row = database.prepare(`
-    SELECT d.id, d.name, d.mime_type, d.size, d.created_at, d.updated_at,
+    SELECT d.id, d.name, d.mime_type, d.size, d.conversation_id, d.created_at, d.updated_at,
       COUNT(c.id) AS chunk_count
     FROM documents d
     LEFT JOIN document_chunks c ON c.document_id = d.id
@@ -121,6 +123,27 @@ export function getDocumentCounts() {
   const chunks = database.prepare("SELECT COUNT(*) AS count FROM document_chunks").get() as { count: number };
   const embeddings = getDocumentEmbeddingCount();
   return { documents: documents.count, documentChunks: chunks.count, embeddedDocumentChunks: embeddings };
+}
+
+export function getDocumentAvailability(conversationId: string) {
+  const row = database.prepare(`
+    SELECT
+      COUNT(DISTINCT d.id) AS documents,
+      COUNT(c.id) AS documentChunks,
+      SUM(CASE WHEN c.embedding_json IS NOT NULL THEN 1 ELSE 0 END) AS embeddedDocumentChunks
+    FROM documents d
+    JOIN document_chunks c ON c.document_id = d.id
+    WHERE d.conversation_id IS NULL OR d.conversation_id = ?
+  `).get(conversationId) as {
+    documents: number;
+    documentChunks: number;
+    embeddedDocumentChunks: number | null;
+  };
+  return {
+    documents: row.documents,
+    documentChunks: row.documentChunks,
+    embeddedDocumentChunks: row.embeddedDocumentChunks ?? 0,
+  };
 }
 
 export function searchLocalDocuments(

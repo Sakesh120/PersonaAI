@@ -96,6 +96,7 @@ describe("local document retrieval", () => {
       name: "field-notes.txt",
       mimeType: "text/plain",
       size: document.size,
+      conversationId: null,
       createdAt: expect.any(String),
       updatedAt: expect.any(String),
       chunkCount: 2,
@@ -170,5 +171,43 @@ describe("local document retrieval", () => {
     form.append("file", new Blob(["not parsed"], { type: "application/pdf" }), "scan.pdf");
     const response = await fetch(`${apiUrl}/api/documents/upload`, { method: "POST", body: form });
     expect(response.status).toBe(415);
+  });
+
+  it("isolates conversation-owned documents and allows legacy global documents", async () => {
+    const upload = async (name: string, text: string, conversationId?: string) => {
+      const form = new FormData();
+      form.append("file", new Blob([text], { type: "text/plain" }), name);
+      if (conversationId) form.append("conversationId", conversationId);
+      const response = await fetch(`${apiUrl}/api/documents/upload`, {
+        method: "POST",
+        body: form,
+      });
+      expect(response.status).toBe(201);
+    };
+    const search = async (query: string, conversationId: string) => {
+      const response = await fetch(`${apiUrl}/api/documents/search`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ query, conversationId }),
+      });
+      return response.json() as Promise<Array<{ text: string }>>;
+    };
+
+    await upload("a-private.txt", "Conversation A private alpha signal.", "conv-a");
+    await upload("b-private.txt", "Conversation B private beta signal.", "conv-b");
+    await upload("global.txt", "Legacy global shared gamma signal.");
+
+    const aResults = await search("alpha signal", "conv-a");
+    expect(aResults.some((item) => item.text.includes("alpha signal"))).toBe(true);
+    expect(aResults.some((item) => item.text.includes("beta signal"))).toBe(false);
+
+    const bResults = await search("alpha signal", "conv-b");
+    expect(bResults.some((item) => item.text.includes("alpha signal"))).toBe(false);
+    expect(bResults.some((item) => item.text.includes("gamma signal"))).toBe(true);
+
+    const globalA = await search("gamma signal", "conv-a");
+    const globalB = await search("gamma signal", "conv-b");
+    expect(globalA.some((item) => item.text.includes("gamma signal"))).toBe(true);
+    expect(globalB.some((item) => item.text.includes("gamma signal"))).toBe(true);
   });
 });

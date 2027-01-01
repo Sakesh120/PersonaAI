@@ -201,7 +201,7 @@ def _prepare_messages(
         "selector_selected=%d selector_rejected_irrelevant=%d selector_duplicates_removed=%d "
         "selector_trimmed=%d token_estimate_calls=%d token_count_cache_hits=%d "
         "token_count_overflows=%d estimation_mode=local_approximate calibration_factor=%.4f "
-        "token_estimate_total_ms=%.2f prompt_assembly_ms=%.2f sources=%s",
+        "token_estimate_total_ms=%.2f prompt_assembly_ms=%.2f system_context_labels=%s",
         conversation_id,
         generation_config.model,
         generation_config.num_ctx,

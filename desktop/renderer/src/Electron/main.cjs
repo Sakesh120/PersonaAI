@@ -32,10 +32,13 @@ function mimeTypeForPath(filePath) {
   return types[path.extname(filePath).toLowerCase()] || "application/octet-stream"
 }
 
-async function indexDocument(filePath, originalName, mimeType) {
+async function indexDocument(filePath, originalName, mimeType, conversationId) {
   const formData = new FormData()
   const contents = fs.readFileSync(filePath)
   formData.append("file", new Blob([contents], { type: mimeType }), originalName)
+  if (conversationId) {
+    formData.append("conversationId", conversationId)
+  }
 
   const response = await fetch(`${API_BASE_URL}/api/documents/upload`, {
     method: "POST",
@@ -107,7 +110,7 @@ ipcMain.handle("files:get", () => {
 })
 
 // Select and save files
-ipcMain.handle("files:select", async () => {
+ipcMain.handle("files:select", async (_event, conversationId) => {
   ensureStorage()
 
   const result = await dialog.showOpenDialog({
@@ -148,7 +151,7 @@ ipcMain.handle("files:select", async () => {
       fileInfo.path = destinationPath
 
       try {
-        const document = await indexDocument(destinationPath, originalName, mimeType)
+        const document = await indexDocument(destinationPath, originalName, mimeType, conversationId)
         fileInfo.id = document.id
         fileInfo.name = document.name
         fileInfo.size = document.size

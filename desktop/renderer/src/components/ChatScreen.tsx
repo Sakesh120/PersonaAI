@@ -10,6 +10,7 @@ import {
   subscribeToChat,
   type ChatConversation,
 } from "../chat-store"
+import { uploadDocument } from "../services/api"
 
 import PersonaLogo from "./PersonaLogo"
 import SidebarUserProfile from "./SidebarUserProfile" // NEW (Code 2)
@@ -58,6 +59,9 @@ function ChatScreen({
   const [isCreatingConversation, setIsCreatingConversation] = useState(false)
   const [conversationListError, setConversationListError] = useState("")
   const [messageLoadError, setMessageLoadError] = useState("")
+  const [uploadStatus, setUploadStatus] = useState("")
+  const [isUploading, setIsUploading] = useState(false)
+  const chatFileInputRef = useRef<HTMLInputElement>(null)
 
   // External store subscription for streaming
   const { messages, isTyping, hasStartedStreaming } = useSyncExternalStore(
@@ -230,6 +234,7 @@ function ChatScreen({
             error instanceof Error ? error.message : "Could not create a conversation."
           )
         }
+
         return
       } finally {
         if (mountedRef.current) {
@@ -243,6 +248,53 @@ function ChatScreen({
     if (mountedRef.current) {
       await refreshConversations()
     }
+  }
+
+  const handleChatFileUpload = async (
+    event: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const selectedFiles = Array.from(event.target.files ?? [])
+    event.target.value = ""
+    if (!selectedFiles.length) return
+    if (!conversationId) {
+      setUploadStatus("Create or select a conversation before uploading documents.")
+      return
+    }
+    setIsUploading(true)
+    setUploadStatus(`Uploading ${selectedFiles.length} document${selectedFiles.length === 1 ? "" : "s"}...`)
+    try {
+      await Promise.all(selectedFiles.map((file) => uploadDocument(file, conversationId)))
+      setUploadStatus(`${selectedFiles.length} document${selectedFiles.length === 1 ? "" : "s"} indexed for this conversation.`)
+    } catch (error) {
+      setUploadStatus(error instanceof Error ? error.message : "Document upload failed.")
+    } finally {
+      setIsUploading(false)
+    }
+  }
+
+  const handleChatFileChoose = async () => {
+    if (!conversationId) {
+      setUploadStatus("Create or select a conversation before uploading documents.")
+      return
+    }
+    if (window.electronAPI?.isElectron) {
+      setIsUploading(true)
+      setUploadStatus("Selecting documents...")
+      try {
+        const files = await window.electronAPI.selectFiles(conversationId)
+        setUploadStatus(
+          files.length
+            ? `${files.length} document${files.length === 1 ? "" : "s"} indexed for this conversation.`
+            : "No documents selected."
+        )
+      } catch (error) {
+        setUploadStatus(error instanceof Error ? error.message : "Document upload failed.")
+      } finally {
+        setIsUploading(false)
+      }
+      return
+    }
+    chatFileInputRef.current?.click()
   }
 
   // NEW (Code 2): stop response
@@ -694,6 +746,27 @@ function ChatScreen({
 
               <div className="flex items-center gap-2">
 
+                <button
+                  type="button"
+                  onClick={() => void handleChatFileChoose()}
+                  disabled={isUploading || !conversationId}
+                  aria-label="Upload documents to this conversation"
+                  title="Upload documents to this conversation"
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-gray-400 transition-all duration-200 hover:bg-white/[0.08] hover:text-white disabled:cursor-not-allowed disabled:opacity-30"
+                >
+                  <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" className="h-5 w-5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M12 16V4m0 0L7.5 8.5M12 4l4.5 4.5M5 14v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4" />
+                  </svg>
+                </button>
+
+                <input
+                  ref={chatFileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(event) => void handleChatFileUpload(event)}
+                />
+
                 {/* Input (ref added from Code 2) */}
                 <input
                   ref={inputRef}
@@ -764,6 +837,12 @@ function ChatScreen({
             {voiceError && (
               <p className="mt-2 text-xs text-red-300">
                 {voiceError}
+              </p>
+            )}
+
+            {uploadStatus && (
+              <p className="mt-2 text-xs text-sky-300" role="status">
+                {uploadStatus}
               </p>
             )}
 

@@ -15,7 +15,7 @@ interface ElectronAPI {
 
   getFiles: () => Promise<SavedFile[]>
 
-  selectFiles: () => Promise<SavedFile[]>
+  selectFiles: (conversationId?: string) => Promise<SavedFile[]>
 
   deleteFile: (id: string) => Promise<boolean>
 

@@ -20,10 +20,11 @@ import {
   saveArchiveChunks,
 } from "../services/memory/persistent-memory.service.js";
 import {
-  getDocumentCounts,
-  getDocumentEmbeddingCount,
+  getDocumentAvailability,
+  listLocalDocuments,
   searchLocalDocuments,
 } from "../repositories/local-document.repository.js";
+import { tokenize } from "../services/rag/relevance.js";
 import {
   getArchiveJob,
   listRetryableArchiveJobs,
@@ -42,6 +43,12 @@ const ARCHIVE_UPDATE_INTERVAL = 8;
 const ARCHIVE_MAX_SOURCE_MESSAGES = 16;
 const ROUTING_CONTEXT_MESSAGES = 4;
 const inFlightArchives = new Set<string>();
+const RETRIEVAL_STOP_WORDS = new Set([
+  "a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "do", "does",
+  "for", "from", "had", "has", "have", "how", "in", "is", "it", "of", "on",
+  "or", "that", "the", "this", "to", "was", "what", "when", "where", "which",
+  "who", "why", "will", "with", "you",
+]);
 
 interface PreparedArchiveUpdate {
   chatId: string;
@@ -101,11 +108,31 @@ function maybeSetInitialTitle(chatId: string, message: string, hadHistory: boole
   }
 }
 
-function buildRetrievalQuery(chatId: string, message: string): string {
-  const recentHistory = buildModelHistory(chatId);
-  if (recentHistory.at(-1)?.content === message) recentHistory.pop();
-  const recent = recentHistory.slice(-4);
-  return [...recent.map((item) => item.content), message].join("\n");
+export function buildRetrievalQuery(chatId: string, message: string): string {
+  const current = message.trim();
+  const needsContext =
+    hasExplicitHistoricalIntent(current)
+    || isContextualHistoricalFollowUp(current)
+    || /^(what|which|how|why|who|where|when)\s*\??$/i.test(current)
+    || /\b(explain|describe|tell me|continue)\b.*\b(this|that|it|these|those|concept|idea|approach|strategy)\b/i.test(current);
+  if (!needsContext) return current;
+
+  const recentUserMessages = buildModelHistoryBundle(chatId)
+    .messages
+    .filter((item) => item.role === "user")
+    .map((item) => item.content);
+  if (recentUserMessages.at(-1) === current) recentUserMessages.pop();
+  return [...recentUserMessages.slice(-2), current].join("\n");
+}
+
+function hasMeaningfulQueryMatch(
+  query: string,
+  item: { name: string; text: string },
+): boolean {
+  const contentTerms = new Set(tokenize(`${item.name} ${item.text}`));
+  return tokenize(query).some((term) =>
+    !RETRIEVAL_STOP_WORDS.has(term) && contentTerms.has(term)
+  );
 }
 
 export interface RoutingHistoryMessage {
@@ -147,11 +174,27 @@ export function decideRetrieval(
 ): {
   sources: Set<"profile" | "archive" | "documents">;
   reason: string;
+  action?: "document-management";
 } {
   const text = message.trim();
   const sources = new Set<"profile" | "archive" | "documents">();
   if (/^(hi|hello|hey|thanks?|thank you|ok(?:ay)?|yes|no|sure|got it|great|cool|good|bye)[.!?\s]*$/i.test(text)) {
     return { sources, reason: "greeting-or-acknowledgement" };
+  }
+  if (
+    /\b(tell|make|give|say)\s+(?:me\s+)?(?:a\s+)?joke\b/i.test(text)
+    || /\b(joke|funny story)\b.*\b(tell|make|give|say)\b/i.test(text)
+    || /^(how are you|what(?:'s| is) up|nice to meet you|have a good day)[.!?\s]*$/i.test(text)
+    || /(?:write|create|make|give)\s+(?:me\s+)?(?:a\s+)?(?:poem|story|song|rap|haiku)\b/i.test(text)
+  ) {
+    return { sources, reason: "clearly-conversational" };
+  }
+  if (
+    /^(?:do|have|got|is|are)\s+(?:you|we)?\s*(?:have|got)?\s*(?:any|my|the|uploaded)?\s*(?:documents?|files?)\b/i.test(text)
+    || /^what\s+(?:documents?|files?)\s+(?:have|did)\s+(?:i|we)\s+(?:uploaded|added|shared)\b/i.test(text)
+    || /^show\s+(?:me\s+)?(?:my\s+)?(?:uploaded\s+)?(?:documents?|files?)\b/i.test(text)
+  ) {
+    return { sources, reason: "document-management", action: "document-management" };
   }
   if (/\b(my|user)\s+(preference|profile|style)\b/i.test(text)) sources.add("profile");
   if (
@@ -174,9 +217,11 @@ export function decideRetrieval(
   }
   if (sources.size) return { sources, reason: "explicit-retrieval-intent" };
   if (/^(what is an? |what are |explain |describe |how does |how do |why does |why do )/i.test(text)) {
+    sources.add("documents");
     return { sources, reason: "general-knowledge-question" };
   }
-  return { sources, reason: "ambiguous-conservative-fallback" };
+  sources.add("documents");
+  return { sources, reason: "substantive-or-uncertain-document-eligible" };
 }
 
 async function retrievePromptContext(
@@ -189,6 +234,14 @@ async function retrievePromptContext(
   const query = buildRetrievalQuery(chatId, message);
   const decision = decideRetrieval(message, routingHistory);
   const selected = decision.sources;
+  const documentAvailability = getDocumentAvailability(chatId);
+  const availableDocuments = documentAvailability.documents;
+  const availableDocumentChunks = documentAvailability.documentChunks;
+  const availableEmbeddedChunks = documentAvailability.embeddedDocumentChunks;
+  const documentManagement = decision.action === "document-management";
+  const documentRetrievalEligible = selected.has("documents") && availableDocuments > 0;
+  const documentRetrievalSkippedConversational = decision.reason === "greeting-or-acknowledgement"
+    || decision.reason === "clearly-conversational";
 
   const profileStartedAt = performance.now();
   const profile = selected.has("profile")
@@ -199,7 +252,7 @@ async function retrievePromptContext(
   const embedCheckStartedAt = performance.now();
   const hasEmbeddings =
     (selected.has("archive") && getMemoryCounts().embeddedIndexRecords > 0)
-    || (selected.has("documents") && getDocumentEmbeddingCount() > 0);
+    || (documentRetrievalEligible && availableEmbeddedChunks > 0);
   const embedCheckMs = performance.now() - embedCheckStartedAt;
 
   let queryEmbedding: number[] | undefined;
@@ -225,12 +278,46 @@ async function retrievePromptContext(
   const archiveRetrievalMs = performance.now() - archiveStartedAt;
 
   const documentStartedAt = performance.now();
-  const documents = selected.has("documents")
-    ? searchLocalDocuments(query, DOCUMENT_CANDIDATE_LIMIT, queryEmbedding, chatId)
-        .filter((item) => item.score > 0.35 || item.semanticSimilarity >= 0.45)
-    : [];
+  let retrievedDocumentCandidates: ReturnType<typeof searchLocalDocuments> = [];
+  let documentRetrievalError: unknown;
+  if (documentRetrievalEligible) {
+    try {
+      retrievedDocumentCandidates = searchLocalDocuments(
+        query,
+        DOCUMENT_CANDIDATE_LIMIT,
+        queryEmbedding,
+        chatId,
+      );
+    } catch (error) {
+      documentRetrievalError = error;
+    }
+  }
+  const documents = retrievedDocumentCandidates
+    .filter((item) =>
+      item.semanticSimilarity >= 0.45
+      || (item.score > 0.35 && hasMeaningfulQueryMatch(query, item))
+    );
   const documentRetrievalMs = performance.now() - documentStartedAt;
-  const hasDocuments = getDocumentCounts().documents > 0;
+  if (documentRetrievalError) {
+    console.error("chat document retrieval failed", {
+      conversationId: chatId,
+      decisionReason: decision.reason,
+      eligibleDocumentCount: availableDocuments,
+      error: documentRetrievalError instanceof Error ? documentRetrievalError.message : String(documentRetrievalError),
+    });
+    throw documentRetrievalError;
+  }
+  const documentRetrievalState = documentManagement
+    ? "document-management-metadata"
+    : availableDocuments === 0
+      ? "no-documents-available"
+      : documentRetrievalSkippedConversational
+        ? "conversational-skipped"
+        : documentRetrievalEligible && documents.length === 0
+          ? "attempted-no-relevant-candidates"
+          : documentRetrievalEligible
+            ? "relevant-candidates-found"
+            : "retrieval-skipped";
 
   console.info("chat memory retrieval", {
     conversationId: chatId,
@@ -245,6 +332,17 @@ async function retrievePromptContext(
     profileRecords: profile.length,
     archiveChunks: memories.length,
     documentChunks: documents.length,
+    eligibleDocumentCount: availableDocuments,
+    eligibleDocumentChunkCount: availableDocumentChunks,
+    eligibleEmbeddedChunkCount: availableEmbeddedChunks,
+    decisionReason: decision.reason,
+    queryClassification: decision.reason,
+    documentRetrievalAttempted: documentRetrievalEligible,
+    queryEmbeddingGenerated: Boolean(queryEmbedding),
+    retrievedDocumentCandidates: retrievedDocumentCandidates.length,
+    survivingDocumentCandidates: documents.length,
+    documentCandidatesPassedToSelector: documents.length,
+    documentRetrievalState,
     semanticQuery: Boolean(queryEmbedding),
     decision: decision.reason,
     selectedSources: [...selected],
@@ -252,6 +350,29 @@ async function retrievePromptContext(
   });
   const context: Record<string, string> = {};
   const candidates: ContextCandidate[] = [...historyCandidates];
+
+  if (documentManagement) {
+    const metadataDocuments = listLocalDocuments(chatId);
+    const metadata = metadataDocuments.length
+      ? [
+        "Uploaded documents:",
+        ...metadataDocuments.map((item) =>
+          `- ${item.name} (${item.mimeType}, ${item.size} bytes, ${item.chunkCount} chunks, uploaded ${item.createdAt})`
+        ),
+      ].join("\n")
+      : "No uploaded documents are available in this conversation.";
+    context.document_rag = metadata;
+    candidates.push({
+      id: "document-management:metadata",
+      sourceType: "document_rag",
+      content: metadata,
+      sourceName: "document_rag",
+      metadata: {
+        documentManagement: true,
+        conversationId: chatId,
+      },
+    });
+  }
 
   if (profile.length) {
     context.user_profile = `Relevant user profile:\n${profile
@@ -351,7 +472,7 @@ async function retrievePromptContext(
         },
       });
     }
-  } else if (hasDocuments) {
+  } else if (availableDocuments > 0 && documentRetrievalEligible && !documentManagement) {
     const notice = "No relevant passages were retrieved from uploaded documents for this request. If the user asks about uploaded-document content, explain that the available evidence is insufficient; otherwise continue ordinary conversation.";
     context.document_rag = notice;
     candidates.push({

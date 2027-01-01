@@ -1,7 +1,7 @@
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import PersonaLogo from "./PersonaLogo"
 import SidebarUserProfile from "./SidebarUserProfile" // NEW (Code 2)
-import { deleteDocument, listDocuments, uploadDocument } from "../services/api"
+import { deleteDocument, listDocuments } from "../services/api"
 
 interface SavedFile {
   id: string
@@ -11,6 +11,7 @@ interface SavedFile {
   type: string
   path: string
   uploadedAt: string
+  conversationId?: string | null
   indexed?: boolean
   indexingError?: string
   remote?: boolean
@@ -43,7 +44,6 @@ function FilesScreen({
     return localStorage.getItem("personaAI_profileImage") || null
   })
 
-  const fileInputRef = useRef<HTMLInputElement>(null)
 
   // Load saved files
   useEffect(() => {
@@ -73,6 +73,7 @@ function FilesScreen({
             type: document.mimeType,
             path: "",
             uploadedAt: document.createdAt,
+            conversationId: document.conversationId,
             indexed: true,
             remote: true,
           }))
@@ -101,78 +102,6 @@ function FilesScreen({
       window.removeEventListener("personaAI-profile-updated", handleProfileUpdate)
     }
   }, [])
-
-  // Choose file
-  const handleChooseFile = async () => {
-    if (!window.electronAPI?.isElectron) {
-      fileInputRef.current?.click()
-      return
-    }
-
-    try {
-      const newFiles = await window.electronAPI.selectFiles()
-
-      if (newFiles.length > 0) {
-        setFiles((previousFiles) => {
-          const existingIds = new Set(previousFiles.map((file) => file.id))
-          return [...previousFiles, ...newFiles.filter((file) => !existingIds.has(file.id))]
-        })
-      }
-      setServiceError("")
-    } catch (error) {
-      setServiceError(error instanceof Error ? error.message : "Could not upload selected files.")
-    }
-  }
-
-  // Browser file selection
-  const handleBrowserFiles = async (
-    event: React.ChangeEvent<HTMLInputElement>
-  ) => {
-    const selectedFiles = Array.from(event.target.files ?? [])
-
-    if (selectedFiles.length > 0) {
-      const localFiles = selectedFiles.map((file) => ({
-        id: `${file.name}-${file.lastModified}-${crypto.randomUUID()}`,
-        name: file.name,
-        storedName: file.name,
-        size: file.size,
-        type: file.type || "application/octet-stream",
-        path: URL.createObjectURL(file),
-        uploadedAt: new Date().toISOString(),
-        uploading: true,
-      }))
-      setFiles((previousFiles) => [...previousFiles, ...localFiles])
-
-      await Promise.all(selectedFiles.map(async (file, index) => {
-        const localFile = localFiles[index]
-        try {
-          const document = await uploadDocument(file)
-          setFiles((previousFiles) => previousFiles.map((item) =>
-            item.id === localFile.id
-              ? {
-                ...item,
-                id: document.id,
-                name: document.name,
-                size: document.size,
-                type: document.mimeType,
-                uploadedAt: document.createdAt,
-                indexed: true,
-                uploading: false,
-              }
-              : item
-          ))
-        } catch (error) {
-          setFiles((previousFiles) => previousFiles.map((item) =>
-            item.id === localFile.id
-              ? { ...item, uploading: false, indexingError: error instanceof Error ? error.message : "Upload failed." }
-              : item
-          ))
-        }
-      }))
-    }
-
-    event.target.value = ""
-  }
 
   // Remove file
   const handleRemoveFile = async (id: string) => {
@@ -452,23 +381,11 @@ function FilesScreen({
             </div>
 
             <h3 className="mt-6 text-xl font-semibold">
-              Upload your files
+              No uploaded files
             </h3>
 
             <p className="mx-auto mt-2 max-w-md text-sm leading-6 text-gray-500">
-              Select documents, images or other files from your computer.
-            </p>
-
-            <button
-              type="button"
-              onClick={handleChooseFile}
-              className="mt-7 rounded-xl bg-gradient-to-r from-blue-500 to-purple-500 px-8 py-3 text-sm font-semibold shadow-[0_8px_25px_rgba(59,130,246,0.2)] transition-all duration-200 hover:-translate-y-0.5 hover:shadow-[0_12px_30px_rgba(59,130,246,0.3)] active:translate-y-0"
-            >
-              + Choose File
-            </button>
-
-            <p className="mt-4 text-[11px] text-gray-600">
-              Multiple files supported
+              Upload documents from the active chat conversation. This library shows stored documents and their ownership.
             </p>
 
             {serviceError && (
@@ -477,13 +394,6 @@ function FilesScreen({
               </p>
             )}
 
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={handleBrowserFiles}
-            />
 
           </div>
         </div>
@@ -555,6 +465,10 @@ function FilesScreen({
 
                         <span className="max-w-48 truncate">
                           {file.type || "File"}
+                        </span>
+
+                        <span className="text-gray-500">
+                          {file.conversationId ? `Conversation ${file.conversationId}` : "Global / legacy"}
                         </span>
 
                         <span title={file.indexingError} className={file.indexed ? "text-emerald-400" : file.indexingError ? "text-amber-300" : file.uploading ? "text-blue-300" : "text-gray-500"}>

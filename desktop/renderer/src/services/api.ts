@@ -35,6 +35,7 @@ export interface DocumentSummary {
   name: string
   mimeType: string
   size: number
+  conversationId: string | null
   createdAt: string
   updatedAt: string
   chunkCount: number
@@ -97,9 +98,12 @@ export function listDocuments() {
   return request<DocumentSummary[]>("/api/documents")
 }
 
-export function uploadDocument(file: File) {
+export function uploadDocument(file: File, conversationId?: string) {
   const formData = new FormData()
   formData.append("file", file, file.name)
+  if (conversationId) {
+    formData.append("conversationId", conversationId)
+  }
   return request<DocumentSummary>("/api/documents/upload", {
     method: "POST",
     body: formData,
